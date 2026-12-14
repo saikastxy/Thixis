@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-48 -48 96 96" width="1024" height="1024" role="img" aria-labelledby="title">
+  <title id="title">Thixis</title>
+  <g fill="#0E3539">
+    <path d="M-32 -26 L-26 -32 L0 -6 L26 -32 L32 -26 L6 0 L32 26 L26 32 L0 6 L-26 32 L-32 26 L-6 0 Z"/>
+    <path d="M30 -36 L36 -42 L42 -36 L36 -30 Z M-27 -42 L27 -42 L22 -37 L2.5 -37 L2.5 -17.5 L0 -15 L-2.5 -17.5 L-2.5 -37 L-22 -37 Z"/>
+    <path transform="rotate(90)" d="M30 -36 L36 -42 L42 -36 L36 -30 Z M-27 -42 L27 -42 L22 -37 L2.5 -37 L2.5 -17.5 L0 -15 L-2.5 -17.5 L-2.5 -37 L-22 -37 Z"/>
+    <path transform="rotate(180)" d="M30 -36 L36 -42 L42 -36 L36 -30 Z M-27 -42 L27 -42 L22 -37 L2.5 -37 L2.5 -17.5 L0 -15 L-2.5 -17.5 L-2.5 -37 L-22 -37 Z"/>
+    <path transform="rotate(270)" d="M30 -36 L36 -42 L42 -36 L36 -30 Z M-27 -42 L27 -42 L22 -37 L2.5 -37 L2.5 -17.5 L0 -15 L-2.5 -17.5 L-2.5 -37 L-22 -37 Z"/>
+  </g>
+</svg>

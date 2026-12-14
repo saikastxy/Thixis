@@ -1,0 +1,157 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Web.Script.Serialization;
+using LanDesktop.Direct;
+
+namespace LanDesktop.Controller
+{
+    internal static class DesktopAgentActions
+    {
+        private static void CheckFields(Dictionary<string, object> arguments, params string[] allowed)
+        {
+            foreach (string field in arguments.Keys)
+                if (Array.IndexOf(allowed, field) < 0)
+                    throw new ArgumentException("无法识别的参数：" + field);
+        }
+
+        private static int Integer(Dictionary<string, object> arguments, string field)
+        {
+            object value;
+            if (!arguments.TryGetValue(field, out value) || !(value is int))
+                throw new ArgumentException(field + " 必须是整数。");
+            return (int)value;
+        }
+
+        private static Point Position(Dictionary<string, object> arguments, DesktopFrame frame)
+        {
+            Point pixel = new Point(Integer(arguments, "x"), Integer(arguments, "y"));
+            Point wire;
+            if (!ViewerSurface.Map(new Rectangle(0, 0, frame.Width, frame.Height), pixel, false, out wire))
+                throw new ArgumentException("坐标必须位于当前截图的像素范围内。");
+            return wire;
+        }
+
+        private static int Button(Dictionary<string, object> arguments)
+        {
+            object value;
+            if (!arguments.TryGetValue("button", out value)) return 1;
+            switch (value as string)
+            {
+                case "left": return 1;
+                case "right": return 2;
+                case "middle": return 3;
+                default: throw new ArgumentException("button 必须是 left、right 或 middle。");
+            }
+        }
+
+        private static DesktopInput[] KeyChord(Dictionary<string, object> arguments)
+        {
+            object value;
+            IList keys = arguments.TryGetValue("keys", out value) ? value as IList : null;
+            if (keys == null || keys.Count < 1 || keys.Count > 8)
+                throw new ArgumentException("keys 必须是包含 1 至 8 个虚拟键码的数组。");
+            var held = new HashSet<int>();
+            var events = new DesktopInput[keys.Count * 2];
+            for (int i = 0; i < keys.Count; i++)
+            {
+                object key = keys[i];
+                if (!(key is int) || (int)key < 1 || (int)key > 254 || !held.Add((int)key))
+                    throw new ArgumentException("虚拟键码必须是 1 至 254 之间互不重复的整数。");
+                events[i] = new DesktopInput(InputKind.KeyDown, value: (int)key);
+                events[events.Length - 1 - i] = new DesktopInput(InputKind.KeyUp, value: (int)key);
+            }
+            return events;
+        }
+
+        private static object TextResult(string text)
+        {
+            return new { content = new[] { new { type = "text", text = text } } };
+        }
+
+        private static string StringField(Dictionary<string, object> args, string key)
+        {
+            object value;
+            if (!args.TryGetValue(key, out value) || !(value is string))
+                throw new ArgumentException(key + " 必须是字符串。");
+            return (string)value;
+        }
+
+        private static object Transfer(string name, Dictionary<string, object> args, FileTransfer files)
+        {
+            if (files == null || !files.AgentClient)
+                throw new InvalidOperationException("此桌面不支持 Agent 自动收发，请更新两端程序并重新连接。");
+            Guid id;
+            if (name == "desktop_transfer_status")
+            {
+                CheckFields(args, "transfer_id");
+                if (!Guid.TryParseExact(StringField(args, "transfer_id"), "N", out id))
+                    throw new ArgumentException("transfer_id 无效。");
+            }
+            else
+            {
+                CheckFields(args, "local_path", "remote_path", "summary");
+                id = files.StartAgentFile(name == "desktop_upload_file", StringField(args, "local_path"),
+                    StringField(args, "remote_path"), args.ContainsKey("summary") ? StringField(args, "summary") : "");
+            }
+            object status = files.AgentStatus(id, 2000);
+            return new { structuredContent = status, content = new[] {
+                new { type = "text", text = new JavaScriptSerializer().Serialize(status) } } };
+        }
+
+        public static object Run(string name, Dictionary<string, object> arguments, string address,
+            DesktopFrame frame, ViewerInputQueue inputs, FileTransfer files = null)
+        {
+            if (arguments == null) throw new ArgumentException("工具参数必须是对象。");
+            if (name == "desktop_info")
+            {
+                CheckFields(arguments);
+                return new { agent_files = files != null && files.AgentClient,
+                    content = new[] { new { type = "text", text = address } } };
+            }
+            if (name == "desktop_upload_file" || name == "desktop_download_file" || name == "desktop_transfer_status")
+                return Transfer(name, arguments, files);
+            if (frame == null) throw new InvalidOperationException("正在等待被控端的首帧画面，请稍后重试。");
+            Point point;
+            switch (name)
+            {
+                case "desktop_screenshot":
+                    CheckFields(arguments);
+                    return new { content = new object[] {
+                        new { type = "image", mimeType = "image/jpeg", data = Convert.ToBase64String(frame.Jpeg) },
+                        new { type = "text", text = frame.Width + " × " + frame.Height + " 像素" }
+                    } };
+                case "desktop_click":
+                    CheckFields(arguments, "x", "y", "button");
+                    point = Position(arguments, frame);
+                    int button = Button(arguments);
+                    inputs.EnqueueAgent(new[] {
+                        new DesktopInput(InputKind.ButtonDown, point.X, point.Y, button),
+                        new DesktopInput(InputKind.ButtonUp, point.X, point.Y, button)
+                    });
+                    break;
+                case "desktop_move":
+                    CheckFields(arguments, "x", "y");
+                    point = Position(arguments, frame);
+                    inputs.EnqueueAgent(new[] { new DesktopInput(InputKind.Move, point.X, point.Y) });
+                    break;
+                case "desktop_scroll":
+                    CheckFields(arguments, "x", "y", "delta");
+                    point = Position(arguments, frame);
+                    int delta = Integer(arguments, "delta");
+                    if (delta == 0 || delta < Int16.MinValue || delta > Int16.MaxValue)
+                        throw new ArgumentException("delta 必须是 -32768 至 32767 之间的非零整数。");
+                    inputs.EnqueueAgent(new[] { new DesktopInput(InputKind.Wheel, point.X, point.Y, delta) });
+                    break;
+                case "desktop_key":
+                    CheckFields(arguments, "keys");
+                    inputs.EnqueueAgent(KeyChord(arguments));
+                    break;
+                default:
+                    throw new ArgumentException("无法识别的桌面工具。");
+            }
+            return TextResult("操作已加入当前桌面会话的输入队列。");
+        }
+    }
+}

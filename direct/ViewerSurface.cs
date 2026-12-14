@@ -1,0 +1,489 @@
+using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+using LanDesktop.Direct;
+
+namespace LanDesktop.Controller
+{
+    internal sealed class ViewerSurface : ScrollableControl
+    {
+        private readonly Action<DesktopInput> send;
+        private Bitmap desktop;
+        internal readonly GlassToolbar Tools;
+        private MouseButtons pressed;
+        private readonly Stopwatch rateWindow = new Stopwatch();
+        private bool newFrame;
+        private int paintedFrames;
+        private int? paintRate;
+        private bool originalPixels;
+        private bool localDialogOpen;
+
+        public ViewerSurface(Action<DesktopInput> sendInput, Action<GlassAction> tools = null)
+        {
+            send = sendInput;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+            TabStop = true;
+            ImeMode = ImeMode.Disable;
+            BackColor = Color.FromArgb(29, 36, 40);
+            AccessibleName = "被控端当前桌面";
+            if (tools != null)
+            {
+                Tools = new GlassToolbar(this, tools);
+                Tools.Refit();
+                BackColor = Color.White;
+            }
+        }
+
+        public bool OriginalPixels
+        {
+            get { return originalPixels; }
+            set
+            {
+                if (originalPixels == value) return;
+                ReleaseInput();
+                originalPixels = value;
+                AutoScrollPosition = Point.Empty;
+                UpdateScrollArea();
+                RefreshLocalCursor();
+                Invalidate();
+            }
+        }
+
+        // Expose the painted actions to screen readers without taking keyboard
+        // focus or intercepting shortcuts intended for the remote application.
+        protected override AccessibleObject CreateAccessibilityInstance()
+        {
+            return Tools == null ? base.CreateAccessibilityInstance() : new ViewerPeer(this);
+        }
+
+        private sealed class ViewerPeer : ControlAccessibleObject
+        {
+            private readonly ViewerSurface surface;
+            private readonly AccessibleObject[] children = new AccessibleObject[(int)GlassAction.Status + 1];
+            public ViewerPeer(ViewerSurface owner) : base(owner)
+            {
+                surface = owner;
+                for (int i = 1; i < children.Length; i++) children[i] = new ToolPeer(owner, (GlassAction)i);
+            }
+            public override int GetChildCount()
+            {
+                int count = 0;
+                for (int i = 1; i < children.Length; i++)
+                    if (!surface.Tools.BoundsOf((GlassAction)i).IsEmpty) count++;
+                return count;
+            }
+            public override AccessibleObject GetChild(int index)
+            {
+                for (int i = 1; i < children.Length; i++)
+                    if (!surface.Tools.BoundsOf((GlassAction)i).IsEmpty && index-- == 0) return children[i];
+                return null;
+            }
+            public override AccessibleObject HitTest(int x, int y)
+            {
+                var hit = surface.Tools.Hit(surface.PointToClient(new Point(x, y)));
+                return hit == GlassAction.None ? base.HitTest(x, y) : children[(int)hit];
+            }
+        }
+
+        private sealed class ToolPeer : AccessibleObject
+        {
+            private readonly ViewerSurface surface;
+            private readonly GlassAction action;
+            public ToolPeer(ViewerSurface owner, GlassAction kind) { surface = owner; action = kind; }
+            public override AccessibleObject Parent { get { return surface.AccessibilityObject; } }
+            public override AccessibleRole Role { get { return AccessibleRole.PushButton; } }
+            public override string Name { get { return surface.Tools.Description(action); } }
+            public override string DefaultAction { get { return "点击"; } }
+            public override Rectangle Bounds { get { return surface.RectangleToScreen(surface.Tools.BoundsOf(action)); } }
+            public override void DoDefaultAction()
+            {
+                if (!surface.IsHandleCreated) return;
+                surface.BeginInvoke((Action)delegate {
+                    if (surface.Enabled && surface.Visible && !surface.localDialogOpen) surface.Tools.Run(action);
+                });
+            }
+        }
+
+        private void UpdateScrollArea()
+        {
+            // The backing store remains the size of the local window, even for a 4K desktop.
+            AutoScrollMinSize = originalPixels && desktop != null ? desktop.Size : Size.Empty;
+            AutoScroll = !AutoScrollMinSize.IsEmpty;
+            if (Tools != null) Tools.Refit();
+        }
+
+        public void ShowFrame(Bitmap next)
+        {
+            Bitmap previous = desktop;
+            bool sizeChanged = (previous == null ? Size.Empty : previous.Size) !=
+                (next == null ? Size.Empty : next.Size);
+            desktop = next;
+            newFrame = next != null;
+            if (sizeChanged && Tools != null) BackColor = next == null ? Color.White : Color.FromArgb(13, 29, 32);
+            if (next == null)
+            {
+                rateWindow.Reset();
+                paintedFrames = 0;
+                paintRate = null;
+            }
+            else if (!rateWindow.IsRunning) rateWindow.Start();
+            if (previous != null) previous.Dispose();
+            if (sizeChanged)
+            {
+                UpdateScrollArea();
+                RefreshLocalCursor();
+            }
+            Invalidate();
+        }
+
+        public int? ReadPaintRate()
+        {
+            double seconds = rateWindow.Elapsed.TotalSeconds;
+            if (seconds >= 1)
+            {
+                paintRate = (int)Math.Round(paintedFrames / seconds);
+                paintedFrames = 0;
+                rateWindow.Restart();
+            }
+            return paintRate;
+        }
+
+        internal static Rectangle Fit(Size viewport, Size frame)
+        {
+            if (viewport.Width < 1 || viewport.Height < 1 || frame.Width < 1 || frame.Height < 1)
+                return Rectangle.Empty;
+            double scale = Math.Min((double)viewport.Width / frame.Width, (double)viewport.Height / frame.Height);
+            int width = Math.Max(1, (int)Math.Round(frame.Width * scale));
+            int height = Math.Max(1, (int)Math.Round(frame.Height * scale));
+            return new Rectangle((viewport.Width - width) / 2, (viewport.Height - height) / 2, width, height);
+        }
+
+        internal Cursor LocalCursorAt(Point location)
+        {
+            if (Tools != null && !localDialogOpen && pressed == MouseButtons.None)
+            {
+                if (Tools.Hit(location) != GlassAction.None) return Cursors.Hand;
+                if (Tools.Holding) return Cursor;
+            }
+            // The host draws its own cursor into the frame.
+            return PointerActive && ClientRectangle.Contains(location) && FrameBounds.Contains(location) ? null : Cursor;
+        }
+
+        // Windows can restore focus to the surface before reporting the viewer as the
+        // active form. When the toolbar has focus, the active form still handles hover.
+        private bool PointerActive { get { return !localDialogOpen && (Capture || Focused || FindForm() == Form.ActiveForm); } }
+
+        internal Rectangle FrameBounds
+        {
+            get
+            {
+                if (desktop == null || ClientSize.Width == 0 || ClientSize.Height == 0) return Rectangle.Empty;
+                if (!originalPixels) return Fit(ClientSize, desktop.Size);
+                Point scroll = AutoScrollPosition;
+                return new Rectangle(desktop.Width > ClientSize.Width ? scroll.X : (ClientSize.Width - desktop.Width) / 2,
+                    desktop.Height > ClientSize.Height ? scroll.Y : (ClientSize.Height - desktop.Height) / 2,
+                    desktop.Width, desktop.Height);
+            }
+        }
+
+        protected override void OnScroll(ScrollEventArgs e)
+        {
+            base.OnScroll(e);
+            if (Tools != null) Tools.Refit();
+            RefreshLocalCursor();
+            Invalidate();
+        }
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr WindowFromPoint(Point screenPoint);
+
+        private void RefreshLocalCursor()
+        {
+            if (!IsHandleCreated) return;
+            Point screenPoint = MousePosition;
+            if (Capture || WindowFromPoint(screenPoint) == Handle)
+                Cursor.Current = LocalCursorAt(PointToClient(screenPoint));
+        }
+
+        protected override void OnSizeChanged(EventArgs e)
+        {
+            base.OnSizeChanged(e);
+            if (Tools != null) Tools.Refit();
+            RefreshLocalCursor();
+        }
+
+        internal static bool Map(Rectangle visible, Point location, bool clamp, out Point position)
+        {
+            position = Point.Empty;
+            if (visible.Width <= 0 || visible.Height <= 0 || (!clamp && !visible.Contains(location))) return false;
+            int dx = Math.Max(0, Math.Min(visible.Width - 1, location.X - visible.X));
+            int dy = Math.Max(0, Math.Min(visible.Height - 1, location.Y - visible.Y));
+            position = new Point((int)Math.Round(dx * 65535.0 / Math.Max(1, visible.Width - 1)),
+                (int)Math.Round(dy * 65535.0 / Math.Max(1, visible.Height - 1)));
+            return true;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BitmapInfoHeader
+        {
+            public uint Size;
+            public int Width, Height;
+            public ushort Planes, BitCount;
+            public uint Compression, SizeImage;
+            public int XPelsPerMeter, YPelsPerMeter;
+            public uint ColorsUsed, ColorsImportant;
+        }
+        [DllImport("gdi32.dll")]
+        private static extern int SetStretchBltMode(IntPtr dc, int mode);
+        [DllImport("gdi32.dll")]
+        private static extern bool SetBrushOrgEx(IntPtr dc, int x, int y, out Point previous);
+        [DllImport("gdi32.dll")]
+        private static extern int StretchDIBits(IntPtr dc, int x, int y, int width, int height,
+            int sourceX, int sourceY, int sourceWidth, int sourceHeight, IntPtr pixels,
+            ref BitmapInfoHeader info, uint usage, uint operation);
+
+        internal static void PaintFrame(Graphics graphics, Bitmap bitmap, Rectangle visible, bool smooth = true)
+        {
+            int width = bitmap.Width, height = bitmap.Height;
+            PixelFormat format = bitmap.PixelFormat;
+            bool packed32 = format == PixelFormat.Format32bppRgb || format == PixelFormat.Format32bppArgb ||
+                format == PixelFormat.Format32bppPArgb;
+            var info = new BitmapInfoHeader { Size = (uint)Marshal.SizeOf(typeof(BitmapInfoHeader)),
+                Width = width, Planes = 1, BitCount = packed32 ? (ushort)32 : (ushort)24 };
+            BitmapData data = bitmap.LockBits(new Rectangle(0, 0, width, height),
+                ImageLockMode.ReadOnly, packed32 ? format : PixelFormat.Format24bppRgb);
+            int copied;
+            try
+            {
+                info.Height = data.Stride >= 0 ? -height : height;
+                IntPtr pixels = data.Stride >= 0 ? data.Scan0 : IntPtr.Add(data.Scan0, data.Stride * (height - 1));
+                IntPtr dc = graphics.GetHdc();
+                try
+                {
+                    // No interpolation at 1:1. For a scaled view HALFTONE filters all contributing
+                    // source pixels, so fine strokes do not disappear when the UI is busy.
+                    bool scaling = visible.Width != width || visible.Height != height;
+                    int previousMode = scaling ? SetStretchBltMode(dc, smooth ? 4 : 3) : 0;
+                    Point previousOrigin, ignored;
+                    previousOrigin = Point.Empty;
+                    bool originChanged = scaling && smooth && SetBrushOrgEx(dc, 0, 0, out previousOrigin);
+                    copied = StretchDIBits(dc, visible.X, visible.Y, visible.Width, visible.Height,
+                        0, 0, width, height, pixels, ref info, 0, 0xcc0020); // SRCCOPY
+                    if (previousMode != 0) SetStretchBltMode(dc, previousMode);
+                    if (originChanged) SetBrushOrgEx(dc, previousOrigin.X, previousOrigin.Y, out ignored);
+                }
+                finally { graphics.ReleaseHdc(dc); }
+            }
+            finally { bitmap.UnlockBits(data); }
+            if (copied == 0 || copied == -1)
+            {
+                graphics.InterpolationMode = visible.Size == bitmap.Size ? InterpolationMode.NearestNeighbor :
+                    InterpolationMode.HighQualityBilinear;
+                graphics.PixelOffsetMode = PixelOffsetMode.Half;
+                graphics.DrawImage(bitmap, visible, 0, 0, width, height, GraphicsUnit.Pixel);
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            Rectangle visible = FrameBounds;
+            if (desktop != null && !visible.IsEmpty)
+            {
+                PaintFrame(e.Graphics, desktop, visible);
+                // Hover repaints must not contribute to the received frame rate.
+                if (newFrame) { paintedFrames++; newFrame = false; }
+            }
+            if (Tools != null) Tools.Paint(e.Graphics, desktop);
+        }
+
+        internal bool MapPointer(Point location, bool clamp, out Point position)
+        {
+            Rectangle frame = FrameBounds;
+            Rectangle visible = Rectangle.Intersect(ClientRectangle, frame);
+            position = Point.Empty;
+            if (visible.Width < 1 || visible.Height < 1) return false;
+            if (clamp)
+                location = new Point(Math.Max(visible.Left, Math.Min(visible.Right - 1, location.X)),
+                    Math.Max(visible.Top, Math.Min(visible.Bottom - 1, location.Y)));
+            return visible.Contains(location) && Map(frame, location, false, out position);
+        }
+
+        private bool Pointer(Point location, bool clamp, InputKind kind, int value)
+        {
+            Point position;
+            if (!MapPointer(location, clamp, out position))
+                return false;
+            send(new DesktopInput(kind, position.X, position.Y, value));
+            return true;
+        }
+
+        private static int ButtonCode(MouseButtons button)
+        {
+            switch (button)
+            {
+                case MouseButtons.Left: return 1;
+                case MouseButtons.Right: return 2;
+                case MouseButtons.Middle: return 3;
+                default: return 0;
+            }
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (localDialogOpen) return;
+            Focus();
+            if (Tools != null && pressed == MouseButtons.None && Tools.Down(e)) return;
+            int value = ButtonCode(e.Button);
+            if (value != 0 && Pointer(e.Location, false, InputKind.ButtonDown, value))
+            {
+                pressed |= e.Button;
+                Capture = true;
+            }
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (Tools != null && Tools.Up(e))
+            {
+                if (!IsDisposed) RefreshLocalCursor();
+                return;
+            }
+            if ((pressed & e.Button) == 0) return;
+            Pointer(e.Location, true, InputKind.ButtonUp, ButtonCode(e.Button));
+            pressed &= ~e.Button;
+            if (pressed == MouseButtons.None)
+            {
+                Capture = false;
+                RefreshLocalCursor();
+            }
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            // Windows skips WM_SETCURSOR while this control has captured a drag.
+            if (Capture) Cursor.Current = LocalCursorAt(e.Location);
+            if (Tools != null && !localDialogOpen && pressed == MouseButtons.None && Tools.Move(e.Location))
+            {
+                Cursor.Current = LocalCursorAt(e.Location);
+                return;
+            }
+            if (PointerActive) Pointer(e.Location, pressed != MouseButtons.None, InputKind.Move, 0);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            if (Tools != null && !Tools.Holding) Tools.Cancel();
+            base.OnMouseLeave(e);
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            if (Tools != null && pressed == MouseButtons.None &&
+                (Tools.Holding || Tools.Hit(e.Location) != GlassAction.None))
+            {
+                var wheel = e as HandledMouseEventArgs;
+                if (wheel != null) wheel.Handled = true;
+                return;
+            }
+            // Keep wheel events on remote applications. The local scroll bars pan the 1:1 view.
+            if (PointerActive && e.Delta != 0 &&
+                Pointer(e.Location, false, InputKind.Wheel, Math.Max(short.MinValue, Math.Min(short.MaxValue, e.Delta))))
+            {
+                HandledMouseEventArgs handled = e as HandledMouseEventArgs;
+                if (handled != null) handled.Handled = true;
+                return;
+            }
+            base.OnMouseWheel(e);
+        }
+
+        public void ReleaseInput()
+        {
+            pressed = MouseButtons.None;
+            if (Tools != null) Tools.Cancel();
+            if (IsHandleCreated && Capture) Capture = false;
+            if (desktop != null) send(new DesktopInput(InputKind.ReleaseAll));
+        }
+
+        public void SetLocalDialogOpen(bool open)
+        {
+            localDialogOpen = open;
+            if (open)
+            {
+                ReleaseInput();
+                Cursor.Current = Cursor;
+            }
+            else RefreshLocalCursor();
+        }
+
+        protected override void OnLostFocus(EventArgs e)
+        {
+            base.OnLostFocus(e);
+            ReleaseInput();
+        }
+
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            base.OnMouseCaptureChanged(e);
+            if (!Capture && Tools != null && Tools.Holding) Tools.Cancel();
+            if (!Capture && pressed != MouseButtons.None) ReleaseInput();
+        }
+
+        private static bool KeyboardMessage(int message)
+        {
+            return message == 0x0100 || message == 0x0101 || message == 0x0104 || message == 0x0105;
+        }
+
+        public override bool PreProcessMessage(ref Message m)
+        {
+            // Let WndProc receive Tab, arrows, and system keys as well as ordinary typing.
+            if (!localDialogOpen && desktop != null && KeyboardMessage(m.Msg)) return false;
+            return base.PreProcessMessage(ref m);
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            const int WM_SETCURSOR = 0x0020, HTCLIENT = 1;
+            if (m.Msg == WM_SETCURSOR && m.WParam == Handle && (m.LParam.ToInt64() & 0xffff) == HTCLIENT)
+            {
+                Cursor.Current = LocalCursorAt(PointToClient(MousePosition));
+                m.Result = (IntPtr)1;
+                return;
+            }
+            if (!localDialogOpen && desktop != null && Focused && KeyboardMessage(m.Msg))
+            {
+                int key = m.WParam.ToInt32();
+                long bits = m.LParam.ToInt64();
+                bool extended = (bits & (1L << 24)) != 0;
+                if (key == 0x10) key = ((bits >> 16) & 255) == 0x36 ? 0xa1 : 0xa0;
+                if (key == 0x11) key = extended ? 0xa3 : 0xa2;
+                if (key == 0x12) key = extended ? 0xa5 : 0xa4;
+                if (key >= 1 && key <= 254)
+                    send(new DesktopInput(m.Msg == 0x0100 || m.Msg == 0x0104 ? InputKind.KeyDown : InputKind.KeyUp,
+                        0, 0, key));
+                m.Result = IntPtr.Zero;
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && Tools != null) Tools.Dispose();
+            if (disposing && desktop != null)
+            {
+                desktop.Dispose();
+                desktop = null;
+            }
+            base.Dispose(disposing);
+        }
+    }
+}

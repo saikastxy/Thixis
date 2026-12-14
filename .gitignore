@@ -1,5 +1,6 @@
 /dist/
 /agent/prompt.txt
+.lan-desktop-agent/
 .env
 .env.*
 *.pfx
