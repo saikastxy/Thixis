@@ -1,0 +1,9 @@
+/dist/
+/agent/prompt.txt
+.env
+.env.*
+*.pfx
+*.p12
+*.key
+__pycache__/
+*.pyc

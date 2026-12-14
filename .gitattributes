@@ -1,0 +1,14 @@
+*.cs text eol=crlf
+*.ps1 text eol=crlf
+*.psm1 text eol=crlf
+*.py text eol=lf
+*.sh text eol=lf
+*.command text eol=lf
+*.md text
+LICENSE text eol=lf
+*.go text eol=lf
+go.mod text eol=lf
+go.sum text eol=lf
+*.dll binary
+*.png binary
+*.jpg binary
