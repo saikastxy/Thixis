@@ -78,6 +78,7 @@ namespace LanDesktop.Direct
         private readonly object gate = new object();
         private readonly Stream transport;
         private readonly object writeGate;
+        private readonly Action<Stream> beforePacket;
         private readonly Action<Exception> onTransportError;
         private readonly Queue<Record> control = new Queue<Record>();
         private readonly byte[] sendBuffer = new byte[DataHeader + ChunkSize], receiveBuffer = new byte[ChunkSize];
@@ -92,7 +93,7 @@ namespace LanDesktop.Direct
         private readonly List<FileTransferEntry> history = new List<FileTransferEntry>();
 
         public FileTransfer(Stream stream, object writeGate, Action<Exception> onTransportError,
-            bool agentClient = false, string agentRoot = null)
+            bool agentClient = false, string agentRoot = null, Action<Stream> beforePacket = null)
         {
             if (stream == null || writeGate == null || onTransportError == null)
                 throw new ArgumentNullException();
@@ -101,6 +102,7 @@ namespace LanDesktop.Direct
             this.agentRoot = agentRoot;
             transport = stream;
             this.writeGate = writeGate;
+            this.beforePacket = beforePacket;
             this.onTransportError = onTransportError;
             new Thread(WriteLoop) { IsBackground = true, Name = "LanDesktop file transfer" }.Start();
         }
@@ -390,6 +392,8 @@ namespace LanDesktop.Direct
                         lock (writeGate)
                         {
                             if (IsDisposed()) return;
+                            // Give the viewer a chance to send input between complete file packets.
+                            if (beforePacket != null) beforePacket(transport);
                             transport.Write(sendBuffer, 0, length);
                             transport.Flush();
                         }

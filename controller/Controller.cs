@@ -136,7 +136,7 @@ namespace LanDesktop.Controller
             certificate.LinkClicked += delegate
             {
                 if (currentDesktop.Checked)
-                    MessageBox.Show(this, "在被控电脑上打开 Host.exe，设置控制码并点击“开始共享”。回到这里，选择局域网设备并输入同一个控制码。\r\n\r\n列表为空时，可以点“手动输入 IP”连接。使用一次性邀请或连接旧版 Host 时，在手动连接页面勾选“使用一次性配对码”。", "连接被控设备");
+                    MessageBox.Show(this, "在被控电脑上打开 Host.exe，设置控制码并开启桌面共享。回到这里，选择局域网设备并输入同一个控制码。\r\n\r\n列表为空时，可以点“手动输入 IP”连接。使用一次性邀请或连接旧版 Host 时，在手动连接页面勾选“使用一次性配对码”。", "连接被控设备");
                 else ShowCertificateHelp();
             };
             helpRow.Controls.Add(certificate);
@@ -237,7 +237,7 @@ namespace LanDesktop.Controller
             pairingField.Visible = direct;
             accountField.Visible = !direct;
             SetCredentialLabel();
-            certificate.Text = direct ? "如何连接被控设备" : "首次连接时如何核对被控端证书";
+            certificate.Text = direct ? "如何连接被控设备" : "如何核对被控端证书";
             certificate.AccessibleName = certificate.Text;
             connect.Text = direct ? "连接当前桌面" : "登录独立桌面";
             Report(direct ? (manual ? "输入被控端的局域网地址和对应的控制码或配对码。" :
@@ -356,7 +356,7 @@ namespace LanDesktop.Controller
         {
             public DeviceNotice()
             {
-                BackColor = Color.White;
+                BackColor = Thixis.Input;
                 Dock = DockStyle.Fill;
                 DoubleBuffered = true;
                 ResizeRedraw = true;
@@ -377,7 +377,7 @@ namespace LanDesktop.Controller
                 if (roomy)
                 {
                     g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-                    using (var wash = new SolidBrush(Color.FromArgb(222, 248, 242)))
+                    using (var wash = new SolidBrush(Thixis.Selection))
                         g.FillEllipse(wash, x - 20 * s, y - 20 * s, 40 * s, 40 * s);
                     Art.Icon(g, Glyph.Desktop, x - 13 * s, y - 12 * s, 26 * s, Thixis.Blue);
                 }
@@ -396,10 +396,10 @@ namespace LanDesktop.Controller
             float s = g.DpiX / 96;
             Rectangle r = e.Bounds;
             bool selected = (e.State & DrawItemState.Selected) != 0;
-            g.FillRectangle(Brushes.White, r);
+            using (var background = new SolidBrush(Thixis.Input)) g.FillRectangle(background, r);
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
             if (selected)
-                Art.Tile(g, Rectangle.Inflate(r, -1, -1), 8 * s, Color.FromArgb(222, 247, 241), Thixis.Line, s);
+                Art.Tile(g, Rectangle.Inflate(r, -1, -1), 8 * s, Thixis.Selection, Thixis.Line, s);
             float y = r.Top + r.Height / 2f;
             Art.Icon(g, Glyph.Desktop, 12 * s, y - 10 * s, 20 * s, Thixis.Blue);
             var flags = TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis |
@@ -464,7 +464,7 @@ namespace LanDesktop.Controller
         private void Report(string message, bool failed)
         {
             status.Text = message;
-            status.ForeColor = failed ? Color.FromArgb(161, 51, 42) : Muted;
+            status.ForeColor = failed ? Thixis.Alert : Muted;
             details.SetToolTip(status, message);
         }
 

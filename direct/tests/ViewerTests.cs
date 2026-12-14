@@ -44,6 +44,75 @@ internal static class ViewerTests
     [DllImport("user32.dll")]
     private static extern IntPtr SetFocus(IntPtr window);
 
+    // Paint each child into a dirty buffer. Drawing the entire form to a
+    // bitmap first can hide missing background paints on transparent buttons.
+    private static Bitmap PaintClient(Control control)
+    {
+        var image = new Bitmap(control.Width, control.Height);
+        using (var g = Graphics.FromImage(image))
+        {
+            g.Clear(Color.Magenta);
+            IntPtr dc = g.GetHdc();
+            try { SendMessage(control.Handle, 0x0318, dc, (IntPtr)4); } // WM_PRINTCLIENT, PRF_CLIENT
+            finally { g.ReleaseHdc(dc); }
+        }
+        return image;
+    }
+
+    private static void TestAcrylicPainting()
+    {
+        using (var parent = new Panel { Size = new Size(600, 250), BackColor = Color.Bisque })
+        {
+            var tabs = new SegmentBar("A", Glyph.Desktop, "B", Glyph.Users) {
+                Dock = DockStyle.None, Bounds = new Rectangle(8, 8, 550, 60) };
+            var button = new AcrylicButton("Connect", Glyph.Connect, true) {
+                Bounds = new Rectangle(8, 80, 200, 48) };
+            var toggle = new AcrylicCheckBox { Text = "Auto", Location = new Point(8, 140) };
+            parent.Controls.AddRange(new Control[] { tabs, button, toggle });
+            parent.CreateControl();
+            using (var track = PaintClient(tabs))
+            {
+                foreach (Control child in new Control[] { button, toggle, tabs.First, tabs.Second })
+                using (var face = PaintClient(child))
+                {
+                    Check(face.GetPixel(0, 0).ToArgb() == parent.BackColor.ToArgb(),
+                        child.GetType().Name + " repaints uncovered corners");
+                    if (child.Parent != tabs) continue;
+                    int x = child.Width / 5, y = child.Height / 2;
+                    Check(face.GetPixel(x, y).ToArgb() == track.GetPixel(child.Left + x, child.Top + y).ToArgb(),
+                        "tab inherits the correct part of the selection track");
+                }
+            }
+        }
+
+        if (!Thixis.Dark) return;
+        var editor = new TextBox { UseSystemPasswordChar = true };
+        using (var field = new Field(editor, Glyph.Key, "Enter the control code") { Width = 350 })
+        {
+            field.CreateControl();
+            Check(editor.TextLength == 0 && HasHint(editor), "empty password field paints a readable hint");
+            editor.Text = "X";
+            Check(!HasHint(editor), "a typed character clears the entire hint");
+            editor.Clear();
+            editor.UseSystemPasswordChar = false;
+            editor.ReadOnly = true;
+            field.SetHint("Waiting for a code");
+            Check(editor.TextLength == 0 && HasHint(editor), "read-only field shows the new hint after switching modes");
+        }
+    }
+
+    private static bool HasHint(TextBox editor)
+    {
+        // Skip the first character cell so a single password bullet cannot pass.
+        using (var image = PaintClient(editor))
+        {
+            for (int y = 0; y < image.Height; y++)
+                for (int x = editor.Font.Height; x < image.Width; x++)
+                    if (image.GetPixel(x, y).G > 135) return true;
+        }
+        return false;
+    }
+
     private static void TestPointerMessages()
     {
         var sent = new List<DesktopInput>();
@@ -108,8 +177,11 @@ internal static class ViewerTests
             surface.Size = new Size(240, 160);
             surface.CreateControl();
             surface.ShowFrame(new Bitmap(640, 480));
+            Check(surface.RequestedViewport == new Size(240, 160), "fit requests the visible area from the host");
             surface.OriginalPixels = true;
             surface.PerformLayout();
+            Check(surface.RequestedViewport == new Size(DesktopProtocol.MaxDimension, DesktopProtocol.MaxDimension),
+                "100% restores native capture, independent of the scroll bars");
             Check(surface.HorizontalScroll.Visible && surface.VerticalScroll.Visible,
                 "scroll bars let the user pan a large desktop at 100%");
             Check(surface.FrameBounds.Size == new Size(640, 480), "one remote pixel per local pixel");
@@ -212,7 +284,7 @@ internal static class ViewerTests
             Point screen = surface.PointToScreen(file);
             AccessibleObject peer = surface.AccessibilityObject.HitTest(screen.X, screen.Y);
             Check(peer != null && peer.Role == AccessibleRole.PushButton && peer.Name == "文件传输" &&
-                surface.AccessibilityObject.GetChildCount() == 7, "painted buttons expose names and hit targets");
+                surface.AccessibilityObject.GetChildCount() == 8, "painted buttons expose names and hit targets");
             Mouse(surface, 0x0200, file);
             Mouse(surface, 0x0201, file, 1);
             Mouse(surface, 0x0202, file);
@@ -251,8 +323,13 @@ internal static class ViewerTests
             Mouse(surface, 0x0202, fold);
             Check(tools.Folded && tools.Hit(file) == GlassAction.None && tools.BoundsOf(GlassAction.Status).IsEmpty,
                 "folding frees previously covered pixels");
-            Check(surface.AccessibilityObject.GetChildCount() == 1 &&
-                surface.AccessibilityObject.GetChild(0).Name.StartsWith("展开工具"), "folded actions leave the accessibility tree");
+            Check(surface.AccessibilityObject.GetChildCount() == 2 &&
+                surface.AccessibilityObject.GetChild(0).Name.StartsWith("展开工具") &&
+                surface.AccessibilityObject.GetChild(1).Name.StartsWith("重置键鼠"), "reset remains accessible when folded");
+            Point reset = Center(tools.BoundsOf(GlassAction.ResetInput));
+            Mouse(surface, 0x0201, reset, 1);
+            Mouse(surface, 0x0202, reset);
+            Check(actions.Count == 2 && actions[1] == GlassAction.ResetInput, "folded reset button invokes its local action");
             Mouse(surface, 0x0204, fold, 2);
             Mouse(surface, 0x0205, fold);
             Check(tools.Hit(fold) == GlassAction.None && Center(tools.BoundsOf(GlassAction.Fold)).Y > away.Y,
@@ -263,11 +340,13 @@ internal static class ViewerTests
             Check(surface.ClientRectangle.Contains(tools.BoundsOf(GlassAction.Disconnect)), "controls stay in view at 1:1");
             surface.ClientSize = new Size(420, 260);
             Check(surface.ClientRectangle.Contains(tools.BoundsOf(GlassAction.Pixels)) &&
-                tools.BoundsOf(GlassAction.Pixels).Right < tools.BoundsOf(GlassAction.Terminal).Left,
+                tools.BoundsOf(GlassAction.Pixels).Right < tools.BoundsOf(GlassAction.Terminal).Left &&
+                surface.ClientRectangle.Contains(tools.BoundsOf(GlassAction.ResetInput)),
                 "compact tools fit the minimum window without overlap");
             tools.Update("disconnected", false, false, false, true);
             surface.ShowFrame(null);
-            Check(tools.BoundsOf(GlassAction.Pixels).IsEmpty && !tools.BoundsOf(GlassAction.Disconnect).IsEmpty,
+            Check(tools.BoundsOf(GlassAction.Pixels).IsEmpty && tools.BoundsOf(GlassAction.ResetInput).IsEmpty &&
+                !tools.BoundsOf(GlassAction.Disconnect).IsEmpty,
                 "session end removes desktop-only actions");
         }
     }
@@ -370,11 +449,71 @@ internal static class ViewerTests
 
     private static void Expect(ViewerInputQueue queue, InputKind kind, int x, int y, int value)
     {
-        Task<DesktopInput> read = Task.Factory.StartNew<DesktopInput>(queue.Take);
-        Check(read.Wait(2000), "input writer woke up");
-        DesktopInput input = read.Result;
+        Task<bool> read = Task.Factory.StartNew<bool>(queue.WaitForInput);
+        Check(read.Wait(2000) && read.Result, "input writer woke up");
+        DesktopInput input = queue.TryTake();
         Check(input != null && input.Kind == kind && input.X == x && input.Y == y && input.Value == value,
             "expected " + kind);
+    }
+
+    private static void TestReset()
+    {
+        using (var viewer = new DesktopViewer("192.168.1.42", "fixture-code", false, delegate { }))
+        {
+            var surface = (ViewerSurface)viewer.Controls[0];
+            var queue = (ViewerInputQueue)typeof(DesktopViewer).GetField("inputs",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).GetValue(viewer);
+            Check(!queue.Reset(), "cannot reset an unapproved session");
+            queue.Approve();
+            surface.Tools.Update("waiting", true, false, false, false);
+            surface.Tools.Run(GlassAction.ResetInput);
+            Expect(queue, InputKind.ReleaseAll, 0, 0, 0);
+            surface.ClientSize = new Size(640, 420);
+            surface.ShowFrame(new Bitmap(640, 420));
+            Mouse(surface, 0x0201, Center(surface.FrameBounds), 1);
+            Check(surface.Capture, "remote drag started");
+            queue.Enqueue(new DesktopInput(InputKind.Viewport, 640, 420));
+            queue.Enqueue(new DesktopInput(InputKind.Viewport, 800, 600));
+            for (int i = 0; i < 255; i++) queue.Enqueue(new DesktopInput(InputKind.KeyDown, value: 65));
+            Check(!surface.HandleResetKey(Keys.None, true) &&
+                surface.HandleResetKey(Keys.Control | Keys.Shift, true) && !surface.Capture,
+                "shortcut releases a drag with a full queue, ordinary F12 remains remote");
+            Expect(queue, InputKind.ReleaseAll, 0, 0, 0);
+            Check(surface.HandleResetKey(Keys.None, true) && surface.HandleResetKey(Keys.None, false),
+                "reset consumes repeat and up even if modifiers were released first");
+            Expect(queue, InputKind.Viewport, 800, 600, 0);
+            for (int i = 0; i < 257; i++) queue.Enqueue(new DesktopInput(InputKind.KeyDown, value: 66));
+            Expect(queue, InputKind.ReleaseAll, 0, 0, 0);
+            queue.Enqueue(new DesktopInput(InputKind.Move, 12, 34));
+            Expect(queue, InputKind.Move, 12, 34, 0);
+            queue.Stop();
+            Check(!queue.Reset(), "reset cannot reopen a closed queue");
+        }
+    }
+
+    private static void TestResetDuringTransfer()
+    {
+        var queue = new ViewerInputQueue();
+        queue.Approve();
+        object writeGate = new object();
+        using (var wire = new MemoryStream())
+        using (var transfer = new FileTransfer(wire, writeGate, delegate { }, beforePacket: queue.WriteNext))
+        {
+            lock (writeGate)
+            {
+                // Only an offer header is emitted into memory. No peer accepts the file.
+                transfer.Send(Application.ExecutablePath);
+                queue.Enqueue(new DesktopInput(InputKind.ButtonDown, 10, 20, 1));
+                queue.Reset();
+            }
+            Check(System.Threading.SpinWait.SpinUntil(delegate {
+                lock (writeGate) return wire.Length > 7;
+            }, 3000), "file writer never sent the offer");
+            wire.Position = 0;
+            Check(DesktopProtocol.ReadInput(wire).Kind == InputKind.ReleaseAll &&
+                FileTransfer.IsPacket(DesktopProtocol.ReadTag(wire)) && queue.TryTake() == null,
+                "release wins the next packet boundary without replaying an unsent press");
+        }
     }
 
     private static void TestInput()
@@ -400,12 +539,12 @@ internal static class ViewerTests
             Expect(queue, InputKind.ButtonUp, 24, 35, 1);
             Expect(queue, InputKind.KeyDown, 0, 0, 162);
             Expect(queue, InputKind.ReleaseAll, 0, 0, 0);
-            Task<DesktopInput> waiting = Task.Factory.StartNew<DesktopInput>(queue.Take);
+            Task<bool> waiting = Task.Factory.StartNew<bool>(queue.WaitForInput);
             queue.Stop();
-            Check(waiting.Wait(2000) && waiting.Result == null, "disconnect wakes writer");
+            Check(waiting.Wait(2000) && !waiting.Result, "disconnect wakes writer");
             queue.Approve();
             queue.Enqueue(new DesktopInput(InputKind.Wheel, 2, 3, 120));
-            Check(queue.Take() == null, "closed queue cannot resume");
+            Check(queue.TryTake() == null, "closed queue cannot resume");
         }
         finally { queue.Stop(); }
     }
@@ -460,7 +599,7 @@ internal static class ViewerTests
             Reject<InvalidOperationException>(() => call("desktop_click", pixel), "reject entire click on full queue");
             call("desktop_move", pixel);
             bool preserved = true;
-            for (int i = 0; i < 255; i++) preserved &= queue.Take().Kind == InputKind.ReleaseAll;
+            for (int i = 0; i < 255; i++) preserved &= queue.TryTake().Kind == InputKind.ReleaseAll;
             Check(preserved, "rejected click preserves the pending input queue");
             Expect(queue, InputKind.Move, 32768, 32768, 0);
             queue.Stop();
@@ -477,12 +616,15 @@ internal static class ViewerTests
         TestOriginalPixels();
         TestImage();
         TestPainting();
+        TestAcrylicPainting();
         TestGlass();
         TestSshTerminal();
         TestTerminalPairing();
         TestLocalCursor();
         TestDialogReleasesMouse();
         TestFileWindowActivation();
+        TestReset();
+        TestResetDuringTransfer();
         TestInput();
         TestAgentActions();
         Console.WriteLine("Passed {0} desktop viewer checks.", checks);

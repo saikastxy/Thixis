@@ -60,7 +60,7 @@ $desktopSources = $theme + @('/r:System.Numerics.dll', $connection, $protocol, $
     $overwriteDialog, (Join-Path $direct 'ClipboardWindow.cs'), (Join-Path $direct 'TerminalPairingDialog.cs'))
 $projectShared = @((Join-Path $direct 'ProjectProtocol.cs'), (Join-Path $direct 'ProjectWindow.cs'))
 $projectHost = @((Join-Path $direct 'ProjectFiles.cs'), (Join-Path $direct 'ProjectSession.cs'),
-    (Join-Path $direct 'ProjectServer.cs'), (Join-Path $direct 'HostProjectWindow.cs'))
+    (Join-Path $direct 'ProjectServer.cs'), (Join-Path $direct 'ProjectSharing.cs'), (Join-Path $direct 'HostProjectWindow.cs'))
 $projectClient = @((Join-Path $direct 'ProjectClient.cs'), (Join-Path $direct 'ControllerProjectWindow.cs'))
 $viewerSources = $desktopPipe + $projectShared + $projectClient + @((Join-Path $direct 'DesktopAgentActions.cs'), (Join-Path $direct 'DesktopViewer.cs'), (Join-Path $direct 'ViewerSurface.cs'),
     (Join-Path $direct 'GlassLens.cs'), (Join-Path $direct 'GlassToolbar.cs'),
@@ -108,18 +108,21 @@ Invoke-Compiler ($common + @('/target:exe', '/main:ViewerTests', '/r:System.Draw
 if ($LASTEXITCODE -ne 0) { throw 'Direct desktop viewer checks failed.' }
 $desktopMcpTests = Join-Path $testDir 'DesktopMcpTests.exe'
 $mcpClient = Join-Path $direct 'tests\McpTestClient.cs'
-Invoke-Compiler ($common + @('/platform:x64', '/target:exe', '/main:DesktopMcpTests',
+$mcpAgent = Join-Path $testDir 'McpTestAgent.exe'
+$mcpChecks = $common + @('/platform:x64', '/target:exe', '/define:THIXIS_CHECKS')
+Invoke-Compiler ($mcpChecks + @("/out:$mcpAgent") + $agentSources)
+Invoke-Compiler ($mcpChecks + @('/main:DesktopMcpTests',
     '/r:System.Drawing.dll', '/r:System.Windows.Forms.dll', "/out:$desktopMcpTests",
     $mcpClient, (Join-Path $direct 'tests\ProtocolTests.cs'), (Join-Path $direct 'tests\DesktopMcpTests.cs')) + $desktopSources + $viewerSources)
-& $desktopMcpTests $agentExe
+& $desktopMcpTests $mcpAgent
 if ($LASTEXITCODE -ne 0) { throw 'Paired desktop MCP checks failed.' }
 $projectTests = Join-Path $testDir 'ProjectTests.exe'
-Invoke-Compiler ($common + @('/platform:x64', '/target:exe', '/main:ProjectTests',
+Invoke-Compiler ($mcpChecks + @('/main:ProjectTests',
     '/r:System.Drawing.dll', '/r:System.Windows.Forms.dll', '/r:System.Numerics.dll', "/out:$projectTests",
     $protocol, $controlCode, $transfer, $agentTransfer, $mcpClient, (Join-Path $direct 'HostShare.cs'),
     (Join-Path $direct 'tests\HostShareTests.cs'), (Join-Path $direct 'tests\ProjectTests.cs')) +
     $theme + $desktopPipe + $projectShared + $projectClient + $projectHost)
-& $projectTests $agentExe
+& $projectTests $mcpAgent
 if ($LASTEXITCODE -ne 0) { throw 'Project sandbox checks failed.' }
 $qualityTests = Join-Path $testDir 'CaptureQualityTests.exe'
 Invoke-Compiler ($common + @('/platform:x64', '/target:exe', '/main:CaptureQualityTests', '/r:System.Drawing.dll',
@@ -148,7 +151,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Agent bridge checks failed.' }
 & (Join-Path $root 'security\tests\Policy.Tests.ps1')
 & (Join-Path $root 'terminal\build.ps1') -OutputDirectory $out -GoExecutable $GoExecutable
 
-$deliveryFiles = @('README.md', 'GUIDE.md', 'LICENSE', 'security/ControllerFirewall.ps1',
+$deliveryFiles = @('README.md', 'CHANGELOG.md', 'GUIDE.md', 'LICENSE', 'security/ControllerFirewall.ps1',
     'assets/concepts/thixis.jpg', 'assets/concepts/shared-desktop.jpg', 'assets/concepts/shared-project.jpg',
     'agent/server.py', 'agent/workspace.py', 'agent/README.md', 'agent/CONNECT.md', 'agent/TERMINAL.md',
     'agent/HOST-CODEX.md', 'third-party/libjpeg-turbo/UPSTREAM.md',

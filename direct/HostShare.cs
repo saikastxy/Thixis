@@ -103,10 +103,10 @@ namespace LanDesktop.Direct
 
     internal sealed class FrameClock : IDisposable
     {
-        public const int TargetFramesPerSecond = 60;
+        public const int TargetFramesPerSecond = 90;
         private static readonly long Interval = (Stopwatch.Frequency + TargetFramesPerSecond / 2) / TargetFramesPerSecond;
         private readonly SafeWaitHandle timer;
-        private long deadline;
+        private long deadline, activeUntil;
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
         private static extern SafeWaitHandle CreateWaitableTimerEx(IntPtr attributes, string name, uint flags, uint access);
@@ -124,11 +124,12 @@ namespace LanDesktop.Direct
             deadline = Stopwatch.GetTimestamp();
         }
 
-        public void WaitNext()
+        public void WaitNext(bool changed)
         {
             long now = Stopwatch.GetTimestamp();
             // Preserve the original cadence across small timing variations. Rebase after a stall.
-            deadline = Math.Max(deadline + Interval, now);
+            if (changed) activeUntil = now + Stopwatch.Frequency / 4;
+            deadline = Math.Max(deadline + (now < activeUntil ? Interval : Stopwatch.Frequency / 60), now);
             long remaining = deadline - now;
             if (remaining <= 0) return;
             long due = -Math.Max(1, remaining * TimeSpan.TicksPerSecond / Stopwatch.Frequency);
@@ -193,11 +194,11 @@ namespace LanDesktop.Direct
             local = address;
             controlCode = reusableCode == null ? null : ControlCode.Validate(reusableCode);
             bool first;
-            instance = new Mutex(false, @"Local\LanDesktop.ConsoleShare", out first);
+            instance = new Mutex(false, HostDesktop.SharePrefix + "ConsoleShare", out first);
             if (!first)
             {
                 instance.Dispose();
-                throw new InvalidOperationException("本机会话已有共享窗口。请先在该窗口停止共享。");
+                throw new InvalidOperationException("本机会话已有桌面共享窗口。请先在该窗口停止桌面共享。");
             }
             try
             {
@@ -273,13 +274,23 @@ namespace LanDesktop.Direct
             }
         }
 
+        // Caller holds gate. A queued click or a modal dialog can outlive its viewer.
+        private bool IsCurrentInputLocked(IntPtr inputTag)
+        {
+            return !stopped && !localDialogOpen && current != null && !current.Closed && current.Authenticated &&
+                (controlCode != null || approved) && current.Input.MessageTag == inputTag;
+        }
+
+        public bool IsCurrentInput(IntPtr inputTag)
+        {
+            lock (gate) return IsCurrentInputLocked(inputTag);
+        }
+
         public bool RequestViewerTerminal(IntPtr inputTag)
         {
             lock (gate)
             {
-                Peer peer = current;
-                return !stopped && !localDialogOpen && peer != null && !peer.Closed && peer.Authenticated &&
-                    peer.TerminalShortcutEnabled && peer.Input.MessageTag == inputTag && peer.Output.RequestTerminal();
+                return IsCurrentInputLocked(inputTag) && current.TerminalShortcutEnabled && current.Output.RequestTerminal();
             }
         }
 
@@ -335,6 +346,7 @@ namespace LanDesktop.Direct
             FileTransfer files = null;
             // Until a viewer requests a limit, capture the primary display at native size.
             int viewport = 0;
+            long slowUntil = 0;
             Thread writer = new Thread(delegate()
             {
                 CapturedFrame frame = new CapturedFrame();
@@ -349,8 +361,14 @@ namespace LanDesktop.Direct
                             if (next == DesktopOutput.OpenTerminal)
                                 DesktopProtocol.WriteTag(tls, DesktopProtocol.OpenViewerTerminal);
                             else
+                            {
+                                long start = Stopwatch.GetTimestamp();
                                 DesktopProtocol.WriteFrame(tls, frame.Width, frame.Height,
                                     frame.Jpeg.GetBuffer(), checked((int)frame.Jpeg.Length));
+                                long end = Stopwatch.GetTimestamp();
+                                if (end - start > Stopwatch.Frequency / 50)
+                                    Volatile.Write(ref slowUntil, end + 2 * Stopwatch.Frequency);
+                            }
                         }
                 }
                 catch (InvalidOperationException ex) { if (!peer.Closed) Stop(ex.Message); }
@@ -405,10 +423,11 @@ namespace LanDesktop.Direct
                             routeAge.Restart();
                         }
                         int bounds = Volatile.Read(ref viewport);
-                        if (capture.Capture(frame.Jpeg, new Size(bounds >> 16, bounds & 65535),
-                            out frame.Width, out frame.Height, window.TransferWindowHandle))
-                            peer.Output.Publish(ref frame);
-                        clock.WaitNext();
+                        bool slowLink = Stopwatch.GetTimestamp() < Volatile.Read(ref slowUntil);
+                        bool changed = capture.Capture(frame.Jpeg, new Size(bounds >> 16, bounds & 65535),
+                            out frame.Width, out frame.Height, window.TransferWindowHandle, slowLink);
+                        if (changed) peer.Output.Publish(ref frame);
+                        clock.WaitNext(changed);
                     }
                 }
             }

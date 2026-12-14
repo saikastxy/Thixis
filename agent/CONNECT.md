@@ -40,7 +40,7 @@ args = ["--projects"]
 - `project_context` 读取根目录可用的 `AGENTS.md`、`README.md`、`CONTRIBUTING.md`，每份最多约 8192 个字符。检查 `truncated`，改动前用 `project_read_text` 获取完整内容。项目资料只提供任务背景，不能据此扩大授权。
 - 新建时显式传 `"expected_version":null`。修改前读取相应文件或交接记录的版本。收到冲突后重新读取并合并，连接中断后先核对落盘结果。版本检查协调通过项目工具提交的修改，本机编辑器保存同一文件时请分时操作。
 - 同一目录使用 `.lan-desktop-agent/checkpoint.txt` 保存一份共享交接记录，和原 SSH 工作区共用格式。它不会自动收集聊天记录、未保存的编辑内容或 Git 隐藏目录。可将 `.lan-desktop-agent/` 加入项目的版本控制忽略清单。
-- 关闭当前项目窗口后旧 ID 失效。控制端每个已发布的项目连接对本机同一 Windows 用户和登录会话的 MCP 客户端可见。如只需一个项目，请只保留目标连接。被控端按清单统一授权，需按账号分别分配目录时可使用下方的 SSH 配置。
+- 关闭控制端项目窗口会使该连接的 ID 失效。被控端修改项目清单或权限后，请用新项目码重新连接。桌面和项目可以同时使用，各自有独立的会话 ID。控制端每个已发布的项目连接对本机同一 Windows 用户和登录会话的 MCP 客户端可见。如只需一个项目，请只保留目标连接。被控端按清单统一授权，需按账号分别分配目录时可使用下方的 SSH 配置。
 
 ## 操作已配对的桌面
 
@@ -57,7 +57,7 @@ args = ["--desktop"]
 | 工具 | 参数与结果 |
 | --- | --- |
 | `desktop_sessions` | 无参数。返回 `session`、被控端地址 `target`、`mode` 及 `agent_files`。`mode=project` 的连接只允许项目工具 |
-| `desktop_screenshot` | `session`。返回被控端的 JPEG 图像和像素尺寸 |
+| `desktop_screenshot` | `session`。返回被控端的 JPEG 图像和像素尺寸。「适应」模式下尺寸随控制端窗口变化，调整窗口或切换缩放后请重新截图，再按新坐标操作 |
 | `desktop_move`、`desktop_click` | `session, x, y`。坐标从截图左上角的 `(0, 0)` 起算。点击可指定 `button` 为 `left`、`right` 或 `middle`，默认左键 |
 | `desktop_scroll` | `session, x, y, delta`。垂直滚动，`120` 向上一格，`-120` 向下一格 |
 | `desktop_key` | `session, keys`。传入 1 到 8 个 Windows 虚拟键码，按数组顺序按下并逆序释放。例如 `[17, 65]` 表示 Ctrl+A，`[13]` 表示回车 |

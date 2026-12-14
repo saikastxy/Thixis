@@ -25,7 +25,12 @@ namespace LanDesktop.Controller
         private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
         internal static readonly SecurityIdentifier User = CurrentUser();
         internal static readonly uint SessionNumber = CurrentSession();
+#if THIXIS_CHECKS
+        // The build's MCP clients must never enumerate the user's live sessions.
+        internal static readonly string Prefix = ViewerPrefix() + "Checks.";
+#else
         internal static readonly string Prefix = ViewerPrefix();
+#endif
 
         [DllImport("kernel32.dll", SetLastError = true)]
         internal static extern bool GetNamedPipeClientSessionId(SafePipeHandle pipe, out uint session);

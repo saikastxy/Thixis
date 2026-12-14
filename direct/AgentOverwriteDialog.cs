@@ -17,7 +17,7 @@ namespace LanDesktop.Direct
         private static TextBox Detail(string title, string text, int height)
         {
             return new TextBox { AccessibleName = title, ReadOnly = true, Multiline = true, Text = text,
-                BackColor = Color.FromArgb(244, 247, 248), BorderStyle = BorderStyle.FixedSingle,
+                BorderStyle = BorderStyle.FixedSingle,
                 ScrollBars = ScrollBars.Vertical, Width = 510, Height = height, TabStop = false,
                 Margin = new Padding(0, 0, 0, 6) };
         }

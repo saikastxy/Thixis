@@ -9,6 +9,9 @@ namespace LanDesktop.Direct
 {
     internal static class ProjectProtocol
     {
+        // Project peers never consume the single desktop viewer slot.
+        public const int Port = 45836;
+
         public static string NewCode()
         {
             var bytes = new byte[12];

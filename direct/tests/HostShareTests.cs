@@ -53,6 +53,7 @@ namespace LanDesktop.Direct
     }
     internal static class HostDesktop
     {
+        internal static readonly string SharePrefix = @"Local\Thixis.Tests." + Guid.NewGuid().ToString("N") + ".";
         public static volatile bool Unlocked = true;
         public static bool Available() { return Unlocked; }
         public static void RequireAvailable()
@@ -62,7 +63,8 @@ namespace LanDesktop.Direct
     }
     internal sealed class DesktopCapture : IDisposable
     {
-        public bool Capture(MemoryStream jpeg, Size viewport, out int width, out int height, IntPtr transferWindow)
+        public bool Capture(MemoryStream jpeg, Size viewport, out int width, out int height, IntPtr transferWindow,
+            bool slowLink)
         {
             HostDesktop.RequireAvailable();
             width = viewport.IsEmpty ? 8 : Math.Min(8, viewport.Width);
@@ -76,6 +78,7 @@ namespace LanDesktop.Direct
     }
     internal sealed class HostInput
     {
+        public static IntPtr RemoteMessageTag() { return IntPtr.Zero; }
         private static int nextTag;
         public readonly IntPtr MessageTag = (IntPtr)Interlocked.Increment(ref nextTag);
         public static IntPtr LastMessageTag;
@@ -84,7 +87,11 @@ namespace LanDesktop.Direct
         public static readonly AutoResetEvent Ignored = new AutoResetEvent(false);
         private volatile bool paused;
         public void SetPaused(bool value) { paused = value; }
-        public void Apply(DesktopInput value) { LastMessageTag = MessageTag; (paused ? Ignored : Received).Set(); }
+        public void Apply(DesktopInput value)
+        {
+            LastMessageTag = MessageTag;
+            (paused && value.Kind != InputKind.ReleaseAll ? Ignored : Received).Set();
+        }
         public void Close() { Closed.Set(); }
     }
 }
@@ -184,6 +191,8 @@ internal static class HostShareTests
                     DesktopProtocol.WriteInput(stream, new DesktopInput(InputKind.KeyDown, value: 65));
                     Check(HostInput.Received.WaitOne(5000), "authorized input");
                     IntPtr clickTag = HostInput.LastMessageTag;
+                    Check(host.IsCurrentInput(clickTag) && !host.IsCurrentInput(oldTag),
+                        "only current desktop input can open the project picker");
                     Check(!host.RequestViewerTerminal(clickTag), "older viewer receives no terminal message");
                     Check(DesktopProtocol.SupportsTerminalShortcut(stream.RemoteCertificate), "host advertises the terminal shortcut");
                     DesktopProtocol.WriteTag(stream, DesktopProtocol.EnableTerminalShortcut);
@@ -243,10 +252,12 @@ internal static class HostShareTests
                 lock (writeGate) DesktopProtocol.WriteInput(stream, new DesktopInput(InputKind.Move, 2048, 4096));
                 Check(HostInput.Received.WaitOne(5000), "the Host still handles pointer motion while a file is offered");
                 share.SetLocalDialogOpen(true);
-                lock (writeGate) DesktopProtocol.WriteInput(stream, new DesktopInput(InputKind.ReleaseAll));
+                lock (writeGate) DesktopProtocol.WriteInput(stream, new DesktopInput(InputKind.ButtonDown, 100, 150, 1));
                 Check(HostInput.Ignored.WaitOne(5000), "an independent Host pairing or configuration prompt still pauses input");
-                share.SetLocalDialogOpen(false);
                 lock (writeGate) DesktopProtocol.WriteInput(stream, new DesktopInput(InputKind.ReleaseAll));
+                Check(HostInput.Received.WaitOne(5000), "the release-only command remains available during a private prompt");
+                share.SetLocalDialogOpen(false);
+                lock (writeGate) DesktopProtocol.WriteInput(stream, new DesktopInput(InputKind.Move, 2048, 4096));
                 Check(HostInput.Received.WaitOne(5000), "remote input resumed");
                 Stopwatch elapsed = Stopwatch.StartNew();
                 while ((!File.Exists(atViewer) || !File.Exists(atHost) || !viewer.CanSend || !host.CanSend) &&

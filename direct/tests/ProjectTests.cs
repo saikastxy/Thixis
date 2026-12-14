@@ -3,6 +3,8 @@ using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -120,6 +122,152 @@ internal static class ProjectTests
         return result.ContainsKey("isError") && Object.Equals(result["isError"], true);
     }
 
+    private static void DenyCode(string code)
+    {
+        using (var client = new ProjectClient(Target))
+        {
+            try { client.Connect(code); }
+            catch (System.Security.Authentication.AuthenticationException) { count++; return; }
+            throw new Exception("Invalid project code accepted");
+        }
+    }
+
+    private static ProjectFiles PickFolder(LanSubnet local, ProjectSharing sharing, HostShare desktop,
+        Stream tls, string root)
+    {
+        DesktopProtocol.WriteInput(tls, new DesktopInput(InputKind.ButtonUp, 12, 34, 1));
+        Check(HostInput.Received.WaitOne(5000), "paired viewer click");
+        IntPtr tag = HostInput.LastMessageTag;
+        string before = sharing.Server.Code;
+        using (var editor = new HostProjectWindow(local, sharing, desktop.SetLocalDialogOpen,
+            input => input == IntPtr.Zero || desktop.IsCurrentInput(input)))
+        {
+            // Drive the picker callback without bringing up a native dialog on the user's desktop.
+            Check(editor.Handle != IntPtr.Zero, "project editor initialized");
+            bool opened = false;
+            editor.AddFolder(IntPtr.Add(tag, 1), delegate { opened = true; return root; });
+            Check(!opened, "a different viewer cannot open the picker");
+            editor.AddFolder(tag, delegate { opened = true; return null; });
+            Check(opened && sharing.Projects.Count == 0 && sharing.Server.Code == before,
+                "remote cancel leaves grants and project code alone");
+            bool paused = false;
+            editor.AddFolder(IntPtr.Zero, delegate { paused = !desktop.IsCurrentInput(tag); return null; });
+            Check(paused && desktop.IsCurrentInput(tag), "local picker pauses and restores viewer input");
+            editor.AddFolder(tag, delegate { desktop.SetLocalDialogOpen(true); return root; });
+            desktop.SetLocalDialogOpen(false);
+            Check(sharing.Projects.Count == 0 && sharing.Server.Code == before, "revalidate the viewer on confirmation");
+            bool interactive = false;
+            editor.AddFolder(tag, delegate {
+                DesktopProtocol.WriteInput(tls, new DesktopInput(InputKind.Move, 20, 50));
+                interactive = HostInput.Received.WaitOne(5000);
+                return root;
+            });
+            Check(interactive && sharing.Projects.Count == 1 && sharing.Projects[0].ReadOnly &&
+                sharing.Projects[0].Root == root && sharing.Server.Code != before, "remote picker adds a read-only folder");
+            string after = sharing.Server.Code;
+            editor.AddFolder(tag, delegate { return root; });
+            Check(sharing.Projects.Count == 1 && sharing.Server.Code == after, "duplicate folder rejected without rotation");
+            editor.Close();
+            return sharing.Projects[0];
+        }
+    }
+
+    private static void SharingModes(ProjectFiles project, bool projectsFirst)
+    {
+        var local = new LanSubnet();
+        var window = new HostWindow();
+        string desktopCode = ProjectProtocol.NewCode();
+        using (var sharing = new ProjectSharing())
+        using (var client = new ProjectClient(Target))
+        {
+            string original = null;
+            if (projectsFirst)
+            {
+                sharing.SetProjects(new List<ProjectFiles> { project });
+                sharing.Start(local, false);
+                original = sharing.Server.Code;
+                Check(!sharing.WithDesktop && client.Connect(original).Length == 1, "project-only pairing");
+            }
+
+            sharing.Start(local, true);
+            Check(sharing.WithDesktop && sharing.Server != null && sharing.KeepAfterDesktop == projectsFirst,
+                "desktop starts or adopts the project listener");
+            var desktop = new HostShare(window, local, desktopCode);
+            desktop.Start();
+            try
+            {
+                using (var viewer = new TcpClient())
+                {
+                    viewer.ReceiveTimeout = viewer.SendTimeout = 5000;
+                    viewer.Connect(IPAddress.Loopback, DesktopProtocol.Port);
+                    using (var tls = ControlCode.OpenViewer(viewer.GetStream(), desktopCode))
+                    {
+                        Check(DesktopProtocol.ReadDecision(tls) && DesktopProtocol.ReadFrame(tls).Width == 8,
+                            "desktop streaming alongside projects");
+                        if (projectsFirst)
+                        {
+                            Check(sharing.Server.Code == original, "desktop preserved existing code");
+                            client.Select(project.Id);
+                        }
+                        else
+                        {
+                            string emptyCode = sharing.Server.Code;
+                            using (var empty = new ProjectClient(Target))
+                                Check(empty.Connect(emptyCode).Length == 0, "automatic sharing grants no implicit folders");
+                            var picked = PickFolder(local, sharing, desktop, tls, project.Root);
+                            DenyCode(emptyCode);
+                            DenyCode(desktopCode);
+                            using (var check = new ProjectClient(Target))
+                            {
+                                var exposed = check.Connect(sharing.Server.Code).Single();
+                                Check(exposed.Id == picked.Id && exposed.ReadOnly, "remote folder is published read-only");
+                            }
+                            sharing.SetProjects(new List<ProjectFiles> { project });
+                            string code = sharing.Server.Code;
+                            Check(client.Connect(code).Single().Id == project.Id, "add folder during desktop sharing");
+                            client.Select(project.Id);
+                            sharing.SetProjects(new List<ProjectFiles> { new ProjectFiles(project.Root, true) });
+                            bool revoked = false;
+                            try { client.Select(project.Id); }
+                            catch (IOException) { revoked = true; }
+                            Check(revoked && sharing.Server.Code != code, "editing permissions revoked the old session");
+                            DenyCode(code);
+                            using (var changed = new ProjectClient(Target))
+                                Check(changed.Connect(sharing.Server.Code).Single().ReadOnly, "new grant is read-only");
+                        }
+                        DesktopProtocol.WriteInput(tls, new DesktopInput(InputKind.Move, 100, 100));
+                        Check(HostInput.Received.WaitOne(5000), "desktop remains interactive during project use");
+                    }
+                }
+            }
+            finally
+            {
+                desktop.Stop("test complete");
+                sharing.EndDesktop();
+            }
+            Check(window.Ended.WaitOne(5000), "desktop stopped");
+            if (projectsFirst)
+            {
+                client.Select(project.Id);
+                Check(sharing.Server.Code == original && !sharing.WithDesktop && !client.Closed,
+                    "standalone project session survived the desktop");
+                sharing.Start(local, true);
+                sharing.SetKeepAfterDesktop(false);
+                sharing.EndDesktop();
+            }
+            Check(sharing.Server == null && !sharing.WithDesktop, "coupled shutdown");
+            sharing.Start(local, true);
+            string kept = sharing.Server.Code;
+            sharing.SetKeepAfterDesktop(true);
+            sharing.EndDesktop();
+            Check(sharing.Server.Code == kept && !sharing.WithDesktop, "explicitly keep projects after desktop");
+            sharing.Start(local, true);
+            var running = sharing.Server;
+            sharing.Stop();
+            Check(running.Stopped && !sharing.WithDesktop && !sharing.KeepAfterDesktop, "full shutdown overrides keep");
+        }
+    }
+
     // NetworkSnapshot and HostDesktop here are the loopback-only HostShareTests fixtures.
     private static void Network(string exe, ProjectFiles edit, ProjectFiles view)
     {
@@ -131,13 +279,7 @@ internal static class ProjectTests
         {
             var tools = Json.Serialize(mcp.Request("tools/list", new { }));
             Check(tools.Contains("project_context") && !tools.Contains("desktop_key"), "project-only tool discovery");
-            bool denied = false;
-            using (var wrong = new ProjectClient(Target))
-            {
-                try { wrong.Connect(ProjectProtocol.NewCode()); }
-                catch (System.Security.Authentication.AuthenticationException) { denied = true; }
-            }
-            Check(denied, "bad code accepted");
+            DenyCode(ProjectProtocol.NewCode());
             Check(a.Connect(host.Code).Length == 2 && b.Connect(host.Code).Length == 2, "project choices");
             Check(!mcp.Sessions("project_sessions").Any(item => item["target"] == Target), "unpublished session leaked");
             a.Select(edit.Id);
@@ -181,7 +323,12 @@ internal static class ProjectTests
             File.WriteAllText(Path.Combine(edit.Root, "README.md"), "项目说明");
             File.WriteAllText(Path.Combine(edit.Root, "AGENTS.md"), "协作规则");
             Local(root, edit, view);
-            if (args.Length > 0) Network(args[0], edit, new ProjectFiles(view.Root, true));
+            if (args.Length > 0)
+            {
+                SharingModes(edit, false);
+                SharingModes(edit, true);
+                Network(args[0], edit, new ProjectFiles(view.Root, true));
+            }
             Console.WriteLine("Passed {0} project sandbox, context and collaboration checks.", count);
             return 0;
         }

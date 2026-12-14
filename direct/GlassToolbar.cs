@@ -8,7 +8,7 @@ using LanDesktop.Direct;
 
 namespace LanDesktop.Controller
 {
-    internal enum GlassAction { None, Fold, Disconnect, Clipboard, Files, Terminal, Pixels, Status }
+    internal enum GlassAction { None, Fold, Disconnect, ResetInput, Clipboard, Files, Terminal, Pixels, Status }
 
     // The glass is composited after the frame; it never becomes part of the
     // decoded desktop or its input coordinate system.
@@ -78,7 +78,7 @@ namespace LanDesktop.Controller
             for (int i = 1; i < items.Length; i++) items[i].Bounds = Rectangle.Empty;
             if (view.Width < 140 || view.Height < 80) return;
 
-            scale = Math.Min(surface.DeviceDpi / 96f, Math.Min(view.Width / 344f, view.Height / 116f));
+            scale = Math.Min(surface.DeviceDpi / 96f, Math.Min(view.Width / 380f, view.Height / 116f));
             int gap = Math.Max(3, (int)(8 * scale));
             int margin = (int)(15 * scale), height = (int)Math.Round(42 * scale);
             labels = view.Width >= 840 * scale && scale >= .95f;
@@ -88,12 +88,12 @@ namespace LanDesktop.Controller
             {
                 Item item = items[i];
                 if (item.Action == GlassAction.Fold && !connected) continue;
-                if (Folded && item.Action != GlassAction.Fold) continue;
+                if (Folded && item.Action != GlassAction.Fold && item.Action != GlassAction.ResetInput) continue;
                 if (!connected && item.Action != GlassAction.Disconnect && item.Action != GlassAction.Clipboard) continue;
                 if (item.Action == GlassAction.Files && !files) continue;
                 int width = height;
-                if (labels && item.Action != GlassAction.Fold)
-                    width = (int)((item.Action == GlassAction.Clipboard ? 101 : 90) * scale);
+                if (labels && !Folded && item.Action != GlassAction.Fold)
+                    width = (int)((item.Action == GlassAction.ResetInput ? 118 : item.Action == GlassAction.Clipboard ? 101 : 90) * scale);
                 x -= width;
                 item.Bounds = new Rectangle(x, y, width, height);
                 x -= gap;
@@ -129,6 +129,7 @@ namespace LanDesktop.Controller
                 case GlassAction.Terminal: return "终端";
                 case GlassAction.Files: return offer ? "待收" : "文件";
                 case GlassAction.Clipboard: return "剪贴板";
+                case GlassAction.ResetInput: return "重置键鼠";
                 case GlassAction.Disconnect: return ended ? "关闭" : "断开";
                 default: return "";
             }
@@ -142,6 +143,7 @@ namespace LanDesktop.Controller
                 case GlassAction.Terminal: return "远程终端";
                 case GlassAction.Files: return offer ? "文件传输 · 有文件待接收" : "文件传输";
                 case GlassAction.Clipboard: return "远程剪贴板";
+                case GlassAction.ResetInput: return "重置键鼠 · Ctrl + Shift + F12";
                 case GlassAction.Disconnect: return ended ? "关闭窗口" : "断开连接";
                 case GlassAction.Fold: return (Folded ? "展开工具" : "收起工具") +
                     (bottom ? " · 右键移到右上角" : " · 右键移到右下角");
@@ -158,6 +160,7 @@ namespace LanDesktop.Controller
                 case GlassAction.Terminal: return Glyph.Terminal;
                 case GlassAction.Files: return Glyph.Folder;
                 case GlassAction.Clipboard: return Glyph.Clipboard;
+                case GlassAction.ResetInput: return Glyph.Refresh;
                 case GlassAction.Disconnect: return Glyph.Power;
                 case GlassAction.Fold: return Folded ? Glyph.Expand : Glyph.Collapse;
                 default: return Glyph.Info;
@@ -231,6 +234,12 @@ namespace LanDesktop.Controller
 
         internal void Run(GlassAction action)
         {
+            if (action == GlassAction.ResetInput)
+            {
+                // The shortcut must work even when the frame is stalled or the view is too small.
+                if (connected) invoke(action);
+                return;
+            }
             if (action == GlassAction.None || BoundsOf(action).IsEmpty) return;
             if (action == GlassAction.Fold || action == GlassAction.Status)
             {
@@ -247,7 +256,7 @@ namespace LanDesktop.Controller
             {
                 int center = surface.ClientSize.Height / 2;
                 float side = 46 * scale;
-                Art.Mark(g, (surface.Width - side) / 2, center - side, side);
+                Art.Mark(g, (surface.Width - side) / 2, center - side, side, Thixis.Ink);
                 TextRenderer.DrawText(g, state, surface.Font, new Rectangle(24, center + 12,
                     Math.Max(1, surface.ClientSize.Width - 48), Math.Max(1, center - 25)), Thixis.Ink,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);

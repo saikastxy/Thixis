@@ -132,13 +132,14 @@ namespace LanDesktop.Direct
         private readonly Label codeLabel = new Label(), status = new Label();
         private readonly Button refresh = new AcrylicButton("刷新", Glyph.Refresh);
         private readonly AcrylicButton codeAction = new AcrylicButton("显示", Glyph.Eye);
-        private readonly Button start = new AcrylicButton("开始共享", Glyph.Share, true);
-        private readonly Button stop = new AcrylicButton("停止共享", Glyph.Stop) { Danger = true };
+        private readonly Button start = new AcrylicButton("共享桌面和 Agent", Glyph.Share, true);
+        private readonly Button stop = new AcrylicButton("停止桌面和 Agent", Glyph.Stop) { Danger = true };
         private readonly Button allow = new AcrylicButton("允许控制", Glyph.Check, true);
         private readonly Button decline = new AcrylicButton("拒绝", Glyph.None) { Danger = true };
         private readonly Button files = new AcrylicButton("文件传输", Glyph.Folder);
         private readonly LinkLabel independent = new LinkLabel();
         private readonly LinkLabel projects = new LinkLabel { Text = "Agent 项目", AutoSize = true, Margin = new Padding(0, 7, 18, 0) };
+        private readonly ProjectSharing projectSharing = new ProjectSharing();
         private HostProjectWindow projectWindow;
         private readonly CheckBox autoStart = new AcrylicCheckBox {
             Text = "下次打开被控端时自动开始共享" };
@@ -190,7 +191,7 @@ namespace LanDesktop.Direct
             {
                 Graphics g = e.Graphics;
                 float s = g.DpiX / 96;
-                g.Clear(Color.White);
+                g.Clear(BackColor);
                 var area = new Rectangle(0, 0, Math.Max(1, Width - (int)(26 * s)), Height);
                 TextRenderer.DrawText(g, SelectedIndex < 0 ? "未选择局域网网卡" : Text, Font, area,
                     Enabled && SelectedIndex >= 0 ? Ink : Thixis.Muted, TextFormatFlags.VerticalCenter |
@@ -259,7 +260,7 @@ namespace LanDesktop.Direct
             mode.Second.CheckedChanged += delegate { oneTimeHint.Visible = Legacy; };
             panel.Controls.Add(options, 0, 5);
 
-            var permissions = LabelText("持码者可查看主屏幕、操作键鼠，并在以下目录自动收发文件。\r\n" +
+            var permissions = LabelText("桌面控制者可查看主屏幕、操作键鼠、添加只读项目，并在以下目录自动收发文件。\r\n" +
                 FileTransfer.HostAgentRoot);
             permissions.UseMnemonic = false;
             permissions.AutoEllipsis = true;
@@ -273,7 +274,8 @@ namespace LanDesktop.Direct
             panel.Controls.Add(permissions, 0, 6);
 
             start.Click += delegate { StartSharing(); };
-            stop.Click += delegate { StopSharing("已停止共享。"); };
+            stop.Click += delegate { StopSharing(projectSharing.KeepAfterDesktop ?
+                "桌面共享已停止，Agent 项目仍在共享。" : "桌面和 Agent 共享已停止。"); };
             allow.Click += delegate { Answer(true); };
             decline.Click += delegate { Answer(false); };
             files.Click += delegate { OpenFiles(); };
@@ -306,18 +308,8 @@ namespace LanDesktop.Direct
                 action.Margin = new Padding(0, 0, 8, 0);
                 tools.Controls.Add(action);
             }
-            projects.LinkClicked += delegate
-            {
-                var network = networks.SelectedItem as InterfaceItem;
-                if (share != null || projectWindow != null) return;
-                if (network == null) { status.Text = "请先选择项目共享使用的局域网网卡。"; return; }
-                using (var dialog = new HostProjectWindow(network.Local))
-                {
-                    projectWindow = dialog;
-                    try { dialog.ShowDialog(this); }
-                    finally { projectWindow = null; }
-                }
-            };
+            projects.LinkClicked += delegate { OpenProjects(); };
+            projectSharing.Changed += ProjectsChanged;
             tools.Controls.Add(projects);
             tools.Controls.Add(independent);
             panel.Controls.Add(tools, 0, 8);
@@ -347,10 +339,19 @@ namespace LanDesktop.Direct
                 if (pairing.Text.Length == 0) pairing.Focus(); else start.Focus();
             };
             timer.Tick += delegate {
+                if (projectSharing.Server != null && (projectSharing.Server.Stopped || !HostDesktop.Available()))
+                {
+                    StopAllSharing("共享已停止，请检查本机桌面和网络。");
+                    return;
+                }
                 if (share != null) share.CheckLocalState();
                 RefreshOfferNotice();
             };
             FormClosing += delegate {
+                projectSharing.Changed -= ProjectsChanged;
+                if (projectWindow != null) projectWindow.Close();
+                projectSharing.Dispose();
+                timer.Stop();
                 if (terminalWindow != null) terminalWindow.Close();
                 if (clipboardWindow != null) clipboardWindow.Close();
                 if (share != null) share.Stop("窗口已关闭。");
@@ -376,8 +377,7 @@ namespace LanDesktop.Direct
                 (m.Msg == 0x0218 && change == 4))
             {
                 const string reason = "本地会话已锁定、切换或挂起，共享已停止。";
-                if (share != null) StopSharing(reason);
-                if (projectWindow != null) projectWindow.StopSharing(reason);
+                StopAllSharing(reason);
             }
             base.WndProc(ref m);
         }
@@ -423,6 +423,65 @@ namespace LanDesktop.Direct
         {
             localDialogOpen = value;
             UpdateInputPermission();
+        }
+
+        private bool AcceptsProjectInput(IntPtr tag)
+        {
+            return tag == IntPtr.Zero || (share != null && share.IsCurrentInput(tag));
+        }
+
+        private void OpenProjects()
+        {
+            if (!AcceptsProjectInput(HostInput.RemoteMessageTag()))
+            {
+                status.Text = "请在当前桌面连接中重新打开「Agent 项目」。";
+                return;
+            }
+            if (projectWindow != null)
+            {
+                if (projectWindow.WindowState == FormWindowState.Minimized) projectWindow.WindowState = FormWindowState.Normal;
+                projectWindow.Activate();
+                return;
+            }
+            var network = networks.SelectedItem as InterfaceItem;
+            if (network == null) { status.Text = "请先选择项目共享使用的局域网网卡。"; return; }
+            projectWindow = new HostProjectWindow(network.Local, projectSharing, SetLocalDialogOpen, AcceptsProjectInput);
+            projectWindow.FormClosed += delegate
+            {
+                projectWindow = null;
+                if (!projectSharing.WithDesktop) projectSharing.Stop();
+                UpdateProjectState();
+            };
+            UpdateProjectState();
+            projectWindow.Show();
+        }
+
+        private void UpdateProjectState()
+        {
+            bool active = projectSharing.Server != null;
+            if (!active && projectWindow == null) projectSharing.ForgetProjects();
+            // One network selection applies to both listeners and to the address in the editor.
+            networks.Enabled = refresh.Enabled = share == null && !active && projectWindow == null;
+            independent.Visible = share == null && !active;
+            timer.Enabled = active || share != null;
+            projects.Text = !active ? "Agent 项目" : projectSharing.Projects.Count == 0 ?
+                "Agent 项目 · 已开启，添加文件夹" : "Agent 项目 · 共享中 (" + projectSharing.Projects.Count + ")";
+            start.Text = active ? "开始桌面共享" : "共享桌面和 Agent";
+            stop.Text = projectSharing.KeepAfterDesktop ? "停止桌面共享" : "停止桌面和 Agent";
+            if (share == null)
+            {
+                Brand.State(active ? "仅共享 Agent" : "未共享", active ? Thixis.Ready : Thixis.Muted);
+                Text = active ? Title + " · 仅共享 Agent 项目" : Title;
+            }
+        }
+
+        private void ProjectsChanged()
+        {
+            UpdateProjectState();
+            if (share != null || projectSharing.WithDesktop) return;
+            status.ForeColor = Thixis.Muted;
+            status.Text = projectSharing.Server == null ? "Agent 项目共享已停止。" :
+                "仅共享 Agent 项目。开启桌面共享不会中断现有项目连接。";
         }
 
         private void UpdateInputPermission()
@@ -534,7 +593,7 @@ namespace LanDesktop.Direct
             {
                 if (!autoStart.Checked) HostCodeSettings.DisableAutoStart();
                 else if (share != null) SaveControlSettings();
-                else status.Text = "点击“开始共享”后将记住此网络。下次打开被控端时会自动共享。";
+                else status.Text = "开始桌面共享后将记住此网络。下次打开被控端时会自动共享桌面和 Agent。";
             }
             catch (Exception)
             {
@@ -550,17 +609,16 @@ namespace LanDesktop.Direct
             try
             {
                 if (!Legacy) editableCode = ControlCode.Validate(pairing.Text);
-                HostDesktop.RequireAvailable();
+                projectSharing.Start(item.Local, true);
                 share = new HostShare(this, item.Local, Legacy ? null : editableCode);
                 UpdateInputPermission();
                 share.Start();
-                timer.Start();
                 pairing.Text = Legacy ? share.Invitation : editableCode;
                 pairing.ReadOnly = true;
                 pairing.UseSystemPasswordChar = !Legacy;
                 codeAction.Text = Legacy ? "复制" : "显示";
                 codeAction.Enabled = true;
-                start.Visible = independent.Visible = projects.Visible = false;
+                start.Visible = false;
                 stop.Visible = stop.Enabled = true;
                 networks.Enabled = refresh.Enabled = mode.Enabled = false;
                 AcceptButton = null;
@@ -577,7 +635,7 @@ namespace LanDesktop.Direct
             {
                 if (share != null) share.Stop("未能开始共享。");
                 share = null;
-                timer.Stop();
+                projectSharing.EndDesktop();
                 if (!Legacy) editableCode = pairing.Text;
                 Idle("无法开始共享。" + ex.Message);
             }
@@ -594,16 +652,15 @@ namespace LanDesktop.Direct
             codeLabel.Text = Legacy ? "一次性配对码" : "控制码（8–64 个字符）";
             codeAction.Symbol = Legacy ? Glyph.Copy : Glyph.Eye;
             codeField.SetHint(Legacy ? "开始共享后自动生成" : "设置 8–64 个字符的控制码，本机会记住");
-            Brand.State("未共享", Thixis.Muted);
             autoStart.Visible = !Legacy;
             codeAction.Text = Legacy ? "复制" : "显示";
             codeAction.Enabled = !Legacy;
-            start.Visible = independent.Visible = projects.Visible = true;
+            start.Visible = true;
             start.Enabled = networks.SelectedItem != null;
             stop.Visible = allow.Visible = decline.Visible = false;
-            networks.Enabled = refresh.Enabled = mode.Enabled = true;
+            mode.Enabled = true;
             AcceptButton = start;
-            Text = Title;
+            UpdateProjectState();
             status.ForeColor = Thixis.Muted;
             status.Text = message;
             pendingPeer = null;
@@ -614,14 +671,22 @@ namespace LanDesktop.Direct
         {
             if (share == null) return;
             share.Stop(reason);
+            projectSharing.EndDesktop();
             SetFiles(null);
-            timer.Stop();
             Brand.State("正在停止", Thixis.Muted);
             stop.Enabled = false;
             pairing.Clear();
             codeAction.Enabled = false;
             allow.Visible = decline.Visible = false;
             status.Text = reason;
+        }
+
+        private void StopAllSharing(string reason)
+        {
+            if (share == null && projectSharing.Server == null) return;
+            projectSharing.Stop();
+            if (share != null) StopSharing(reason);
+            else status.Text = reason;
         }
 
         private void Answer(bool accept)
@@ -745,7 +810,13 @@ namespace LanDesktop.Direct
 
         public void Finished(HostShare source, string message)
         {
-            Dispatch(source, delegate { timer.Stop(); share = null; Idle(message); });
+            Dispatch(source, delegate
+            {
+                share = null;
+                if (!HostDesktop.Available()) projectSharing.Stop();
+                else projectSharing.EndDesktop();
+                Idle(message);
+            });
         }
     }
 }

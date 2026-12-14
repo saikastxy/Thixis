@@ -79,12 +79,12 @@ namespace LanDesktop.Direct
             var bounds = e.Bounds;
             float scale = e.Graphics.DpiX / 96f;
             int left = (int)(44 * scale), right = (int)(76 * scale);
-            e.Graphics.FillRectangle(Brushes.White, bounds);
+            using (var background = new SolidBrush(Thixis.Input)) e.Graphics.FillRectangle(background, bounds);
             if (selected)
             {
                 e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
                 Art.Tile(e.Graphics, Rectangle.Inflate(bounds, -1, -1), 8 * scale,
-                    Color.FromArgb(222, 247, 241), Thixis.Line, scale);
+                    Thixis.Selection, Thixis.Line, scale);
             }
             Art.Icon(e.Graphics, Glyph.Folder, 12 * scale, bounds.Top + bounds.Height / 2 - 10 * scale, 21 * scale, Thixis.Blue);
             var flags = TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix;

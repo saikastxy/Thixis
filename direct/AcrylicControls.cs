@@ -63,7 +63,7 @@ namespace LanDesktop.Direct
             float s = e.Graphics.DpiX / 96;
             e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
             Art.Tile(e.Graphics, new RectangleF(s, s, Width - 2 * s, Height - 2 * s),
-                12 * s, Color.White, Thixis.Line, s);
+                12 * s, Thixis.Input, Thixis.Line, s);
         }
     }
 
@@ -81,6 +81,9 @@ namespace LanDesktop.Direct
             Primary = primary;
             FlatStyle = FlatStyle.Flat;
             FlatAppearance.BorderSize = 0;
+            // ButtonBase normally paints its own background. Our rounded paths
+            // leave pixels uncovered, so let WinForms paint the parent first.
+            SetStyle(ControlStyles.Opaque, false);
             BackColor = Color.Transparent;
             DoubleBuffered = true;
             Cursor = Cursors.Hand;
@@ -114,20 +117,38 @@ namespace LanDesktop.Direct
             var box = new RectangleF(offset, offset, Width - offset * 2, Height - offset * 2);
             Color ink = Danger ? Thixis.Alert : Thixis.Ink;
             Color border = Art.Mix(Thixis.Line, Thixis.Lake, h);
-            Color top = Color.White, bottom = Art.Mix(Color.FromArgb(239, 249, 248), Color.FromArgb(204, 243, 235), h);
-            if (Danger) { bottom = Color.FromArgb(255, 232, 236); border = Color.FromArgb(234, 167, 175); }
-            if (Primary)
+            Color top, bottom;
+            if (!Enabled)
             {
-                top = Art.Mix(Color.FromArgb(0, 145, 134), Color.FromArgb(0, 154, 141), h);
+                ink = Thixis.Dark ? Color.FromArgb(138, 161, 162) : Color.FromArgb(104, 133, 131);
+                top = bottom = Thixis.Dark ? Color.FromArgb(36, 49, 52) : Color.FromArgb(235, 244, 243);
+                border = Thixis.Dark ? Color.FromArgb(52, 71, 74) : Color.FromArgb(211, 228, 227);
+            }
+            else if (Primary && Thixis.Dark)
+            {
+                top = Art.Mix(Thixis.Blue, Color.FromArgb(138, 241, 226), h);
+                bottom = Art.Mix(Color.FromArgb(52, 189, 183), Thixis.Lake, h);
+                border = Thixis.Lake;
+                ink = Art.Ink;
+            }
+            else if (Primary)
+            {
+                top = Art.Mix(Color.FromArgb(0, 132, 122), Color.FromArgb(0, 136, 125), h);
                 bottom = Art.Mix(Color.FromArgb(0, 110, 116), Color.FromArgb(0, 117, 120), h);
                 border = Color.FromArgb(0, 133, 130);
                 ink = Color.White;
             }
-            if (!Enabled)
+            else if (Danger)
             {
-                ink = Color.FromArgb(104, 133, 131);
-                top = bottom = Color.FromArgb(235, 244, 243);
-                border = Color.FromArgb(211, 228, 227);
+                top = Thixis.Dark ? Color.FromArgb(67, 43, 49) : Color.White;
+                bottom = Thixis.Dark ? Color.FromArgb(55, 35, 42) : Color.FromArgb(255, 232, 236);
+                border = Art.Mix(Thixis.Dark ? Color.FromArgb(130, 73, 84) : Color.FromArgb(234, 167, 175), Thixis.Alert, h);
+            }
+            else
+            {
+                top = Thixis.Dark ? Color.FromArgb(42, 61, 65) : Color.White;
+                bottom = Thixis.Dark ? Art.Mix(Color.FromArgb(32, 49, 53), Thixis.Selection, h)
+                    : Art.Mix(Color.FromArgb(239, 249, 248), Color.FromArgb(204, 243, 235), h);
             }
             float radius = Math.Min(box.Height * .35f, 12 * s);
             using (var path = Art.Round(box, radius))
@@ -164,6 +185,8 @@ namespace LanDesktop.Direct
         private readonly Tween progress;
         public AcrylicCheckBox()
         {
+            SetStyle(ControlStyles.Opaque, false);
+            BackColor = Color.Transparent;
             DoubleBuffered = true;
             AutoSize = true;
             Cursor = Cursors.Hand;
@@ -184,13 +207,14 @@ namespace LanDesktop.Direct
             float y = Height / 2f;
             float t = progress.Value;
             Art.Tile(g, new RectangleF(s, y - 9 * s, 32 * s, 18 * s), 9 * s,
-                Art.Mix(Color.FromArgb(220, 234, 231), Thixis.Blue, t),
-                Art.Mix(Color.FromArgb(136, 167, 165), Thixis.Blue, t), s);
+                Art.Mix(Thixis.Dark ? Thixis.Line : Color.FromArgb(220, 234, 231), Thixis.Blue, t),
+                Art.Mix(Thixis.Dark ? Thixis.Muted : Color.FromArgb(136, 167, 165), Thixis.Blue, t), s);
+            Color knob = Thixis.Dark ? Art.Mix(Thixis.Ink, Art.Ink, t) : Color.White;
             Art.Tile(g, new RectangleF((3 + 14 * t) * s, y - 7 * s, 14 * s, 14 * s), 7 * s,
-                Color.White, Color.FromArgb(52, Thixis.Ink), s);
+                knob, Color.FromArgb(52, Art.Ink), s);
             int label = (int)(41 * s);
             var box = new Rectangle(label, 0, Width - label, Height);
-            TextRenderer.DrawText(g, Text, Font, box, ForeColor,
+            TextRenderer.DrawText(g, Text, Font, box, Enabled ? Thixis.Ink : Thixis.Muted,
                 TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter);
             if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(g, box);
         }
@@ -208,6 +232,7 @@ namespace LanDesktop.Direct
                 Dock = DockStyle.Fill;
                 Cursor = Cursors.Hand;
                 Margin = Padding.Empty;
+                SetStyle(ControlStyles.Opaque, false);
                 BackColor = Color.Transparent;
                 DoubleBuffered = true;
             }
@@ -246,16 +271,17 @@ namespace LanDesktop.Direct
             float s = g.DpiX / 96f;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             Art.Tile(g, new RectangleF(s, s, Width - 2 * s, Height - 2 * s), 14 * s,
-                Color.FromArgb(255, 235, 246, 244), Color.FromArgb(125, Thixis.Line), s);
+                Thixis.Dark ? Thixis.Input : Color.FromArgb(235, 246, 244), Color.FromArgb(125, Thixis.Line), s);
             float x = 5 * s + (Width / 2f - 2 * s) * slide.Value;
             var tab = new RectangleF(x, 5 * s, Width / 2f - 8 * s, Height - 10 * s);
             for (int i = 1; i <= 3; i++)
             {
                 var shadow = RectangleF.Inflate(tab, i * s, i * s);
                 shadow.Offset(0, s);
-                Art.Tile(g, shadow, (10 + i) * s, Color.FromArgb(19 - 4 * i, Thixis.Blue), Color.Transparent, 0);
+                Art.Tile(g, shadow, (10 + i) * s, Color.FromArgb(19 - 4 * i, Thixis.Dark ? Color.Black : Thixis.Blue), Color.Transparent, 0);
             }
-            Art.Tile(g, tab, 10 * s, Color.White, Color.White, s);
+            Art.Tile(g, tab, 10 * s, Thixis.Dark ? Thixis.Selection : Color.White,
+                Thixis.Dark ? Thixis.Line : Color.White, s);
         }
     }
 
@@ -266,6 +292,44 @@ namespace LanDesktop.Direct
         private readonly Tween glow;
         public Glyph Symbol;
         private string hint;
+
+        // Windows' cue banner has a fixed, low-contrast color on dark fields.
+        // Leave editing to the native control and paint only the empty hint.
+        private sealed class DarkHint : NativeWindow
+        {
+            private readonly Field field;
+            private readonly TextBox box;
+            private bool composing;
+
+            public DarkHint(Field owner, TextBox input)
+            {
+                field = owner;
+                box = input;
+                box.HandleCreated += delegate { AssignHandle(box.Handle); };
+                box.HandleDestroyed += delegate { composing = false; ReleaseHandle(); };
+                if (box.IsHandleCreated) AssignHandle(box.Handle);
+                // The native edit may invalidate only the typed characters.
+                box.TextChanged += delegate { box.Invalidate(); };
+            }
+
+            protected override void WndProc(ref Message m)
+            {
+                const int WM_PAINT = 0xF, WM_PRINTCLIENT = 0x318;
+                const int WM_IME_STARTCOMPOSITION = 0x10D, WM_IME_ENDCOMPOSITION = 0x10E;
+                if (m.Msg == WM_IME_STARTCOMPOSITION || m.Msg == WM_IME_ENDCOMPOSITION)
+                {
+                    composing = m.Msg == WM_IME_STARTCOMPOSITION;
+                    box.Invalidate();
+                }
+                base.WndProc(ref m);
+                if ((m.Msg != WM_PAINT && m.Msg != WM_PRINTCLIENT) || composing ||
+                    box.TextLength != 0 || String.IsNullOrEmpty(field.hint)) return;
+                using (Graphics g = m.WParam == IntPtr.Zero ? box.CreateGraphics() : Graphics.FromHdc(m.WParam))
+                    TextRenderer.DrawText(g, field.hint, box.Font, box.ClientRectangle, Thixis.Muted, box.BackColor,
+                        TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine |
+                        TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+            }
+        }
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern IntPtr SendMessage(IntPtr window, int msg, IntPtr wParam, string text);
@@ -285,10 +349,11 @@ namespace LanDesktop.Direct
             if (box != null)
             {
                 box.BorderStyle = BorderStyle.None;
-                box.HandleCreated += delegate { SetHint(hint); };
+                if (Thixis.Dark) new DarkHint(this, box);
+                else box.HandleCreated += delegate { SetHint(hint); };
             }
             editor.Dock = DockStyle.None;
-            editor.BackColor = Color.White;
+            editor.BackColor = Thixis.Input;
             editor.ForeColor = Thixis.Ink;
             editor.GotFocus += delegate { glow.To(1); };
             editor.LostFocus += delegate { glow.To(0); };
@@ -300,8 +365,9 @@ namespace LanDesktop.Direct
         public void SetHint(string value)
         {
             hint = value;
-            if (editor.IsHandleCreated && editor is TextBox)
-                SendMessage(editor.Handle, 0x1501, (IntPtr)1, value); // EM_SETCUEBANNER
+            if (!editor.IsHandleCreated || !(editor is TextBox)) return;
+            if (Thixis.Dark) editor.Invalidate();
+            else SendMessage(editor.Handle, 0x1501, (IntPtr)1, value); // EM_SETCUEBANNER
         }
 
         public override Size GetPreferredSize(Size proposedSize)
@@ -325,7 +391,7 @@ namespace LanDesktop.Direct
             float s = g.DpiX / 96f;
             var r = new RectangleF(2 * s, 2 * s, Width - 4 * s, Height - 4 * s);
             Color rim = Art.Mix(Thixis.Line, Thixis.Lake, glow.Value);
-            Art.Tile(g, r, 11 * s, Color.White, rim, (1 + glow.Value) * s);
+            Art.Tile(g, r, 11 * s, Thixis.Input, rim, (1 + glow.Value) * s);
             Art.Icon(g, Symbol, 13 * s, Height / 2f - 9 * s, 18 * s, Thixis.Blue);
         }
     }

@@ -78,6 +78,11 @@ namespace LanDesktop.Direct
 
         public static void Mark(Graphics g, float x, float y, float size)
         {
+            Mark(g, x, y, size, Ink);
+        }
+
+        public static void Mark(Graphics g, float x, float y, float size, Color color)
+        {
             if (size <= 0) return;
             var saved = g.Save();
             try
@@ -87,7 +92,7 @@ namespace LanDesktop.Direct
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 g.PixelOffsetMode = PixelOffsetMode.Half;
                 bool small = size < 24;
-                using (var ink = new SolidBrush(Ink))
+                using (var ink = new SolidBrush(color))
                 {
                     g.FillPolygon(ink, small ? SmallX : MarkX);
                     for (int side = 0; side < 4; side++)

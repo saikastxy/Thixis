@@ -12,11 +12,12 @@ using LanDesktop.Direct;
 
 namespace LanDesktop.Controller
 {
-    // One network writer consumes the events. Only adjacent motion events are interchangeable.
+    // Only adjacent motion events are interchangeable. All writes share the TLS write lock.
     internal sealed class ViewerInputQueue
     {
         private readonly object gate = new object();
         private readonly LinkedList<DesktopInput> pending = new LinkedList<DesktopInput>();
+        private DesktopInput viewport;
         private bool approved;
         private bool stopped;
 
@@ -30,28 +31,79 @@ namespace LanDesktop.Controller
             lock (gate)
             {
                 if (!approved || stopped) return;
+                if (input.Kind == InputKind.Viewport)
+                {
+                    // Coalesce resizes separately so they never get ahead of a release.
+                    viewport = input;
+                    Monitor.Pulse(gate);
+                    return;
+                }
                 if (input.Kind == InputKind.Move && pending.Last != null && pending.Last.Value.Kind == InputKind.Move)
                 {
                     pending.Last.Value = input;
                     return;
                 }
                 if (pending.Count >= 256)
-                    throw new IOException("网络未能及时传送键鼠输入，连接已结束。");
+                {
+                    ResetLocked();
+                    return;
+                }
                 pending.AddLast(input);
                 Monitor.Pulse(gate);
             }
         }
 
-        public DesktopInput Take()
+        // A manual reset supersedes unsent clicks, keys and moves. Ordinary focus
+        // changes still enqueue ReleaseAll in order after the preceding input.
+        private void ResetLocked()
+        {
+            pending.Clear();
+            pending.AddLast(new DesktopInput(InputKind.ReleaseAll));
+            Monitor.Pulse(gate);
+        }
+
+        public bool Reset()
         {
             lock (gate)
             {
-                while (!stopped && pending.Count == 0) Monitor.Wait(gate);
+                if (!approved || stopped) return false;
+                ResetLocked();
+                return true;
+            }
+        }
+
+        public bool WaitForInput()
+        {
+            lock (gate)
+            {
+                while (!stopped && pending.Count == 0 && viewport == null) Monitor.Wait(gate);
+                return !stopped;
+            }
+        }
+
+        public DesktopInput TryTake()
+        {
+            lock (gate)
+            {
                 if (stopped) return null;
+                if (pending.Count == 0)
+                {
+                    DesktopInput resize = viewport;
+                    viewport = null;
+                    return resize;
+                }
                 DesktopInput next = pending.First.Value;
                 pending.RemoveFirst();
                 return next;
             }
+        }
+
+        // Called with the write lock held. Dequeue only once the wire is available:
+        // a reset can still cancel older input while a file chunk is in flight.
+        public void WriteNext(Stream stream)
+        {
+            DesktopInput next = TryTake();
+            if (next != null) DesktopProtocol.WriteInput(stream, next);
         }
 
         // Commit a whole click or chord before the writer or local UI can interleave
@@ -74,6 +126,7 @@ namespace LanDesktop.Controller
             {
                 stopped = true;
                 pending.Clear();
+                viewport = null;
                 Monitor.PulseAll(gate);
             }
         }
@@ -101,6 +154,9 @@ namespace LanDesktop.Controller
         private bool displayPosted;
         private string message = "正在连接被控端…";
         private bool desktopApproved;
+        private bool supportsViewport;
+        private Size requestedViewport;
+        private readonly System.Diagnostics.Stopwatch resetNotice = new System.Diagnostics.Stopwatch();
         private bool stopped;
         private int terminalDialogPending;
 
@@ -117,12 +173,17 @@ namespace LanDesktop.Controller
             Rectangle work = Screen.FromPoint(Cursor.Position).WorkingArea;
             Size = new Size(Math.Min(work.Width, 1100), Math.Min(work.Height, 760));
             AutoScaleMode = AutoScaleMode.Dpi;
-            BackColor = Color.White;
-            surface = new ViewerSurface(QueueInput, delegate(GlassAction action) {
+            BackColor = Thixis.Canvas;
+            HandleCreated += delegate { Thixis.StyleTitleBar(Handle); };
+            surface = new ViewerSurface(inputs.Enqueue, delegate(GlassAction action) {
                 switch (action)
                 {
                     case GlassAction.Disconnect: Close(); return;
-                    case GlassAction.Pixels: surface.OriginalPixels = !surface.OriginalPixels; break;
+                    case GlassAction.Pixels: surface.OriginalPixels = !surface.OriginalPixels; UpdateViewport(); break;
+                    case GlassAction.ResetInput:
+                        surface.ClearInputState();
+                        if (inputs.Reset()) resetNotice.Restart();
+                        break;
                     case GlassAction.Files: surface.ReleaseInput(); OpenFiles(); break;
                     case GlassAction.Terminal: RequestTerminalDialog(); break;
                     case GlassAction.Clipboard: surface.ReleaseInput(); openClipboard(address); break;
@@ -134,15 +195,36 @@ namespace LanDesktop.Controller
             statusRefresh.Tick += delegate { RefreshStatus(); };
             Shown += delegate {
                 surface.Focus();
+                UpdateViewport();
                 statusRefresh.Start();
                 ThreadPool.QueueUserWorkItem(delegate { Receive(); });
             };
             Deactivate += delegate { surface.SetLocalDialogOpen(true); };
-            Activated += delegate { surface.SetLocalDialogOpen(terminalPromptOpen || overwriteDialogOpen); };
+            Activated += delegate {
+                bool blocked = terminalPromptOpen || overwriteDialogOpen;
+                surface.SetLocalDialogOpen(blocked);
+                if (!blocked) surface.Focus();
+            };
+        }
+
+        private void UpdateViewport()
+        {
+            if (WindowState == FormWindowState.Minimized) return;
+            Size size = surface.RequestedViewport;
+            if (size.IsEmpty) return;
+            lock (gate)
+            {
+                if (stopped || size == requestedViewport) return;
+                requestedViewport = size;
+                if (desktopApproved && supportsViewport)
+                    inputs.Enqueue(new DesktopInput(InputKind.Viewport, size.Width, size.Height));
+            }
         }
 
         private void RefreshStatus()
         {
+            // Sample resizes at most once per tick instead of reallocating on each mouse move.
+            UpdateViewport();
             bool ended;
             bool approved;
             string state;
@@ -166,6 +248,7 @@ namespace LanDesktop.Controller
             {
                 int? fps = surface.ReadPaintRate();
                 if (fps.HasValue) state += fps.Value == 0 ? "　暂无新画面" : "　" + fps.Value + " FPS";
+                if (resetNotice.IsRunning && resetNotice.ElapsedMilliseconds < 1600) state = "已请求释放远程键盘和鼠标";
             }
             if (!IsDisposed) surface.Tools.Update(state, approved && !ended, files != null,
                 files != null && files.IncomingOffer != null, ended);
@@ -302,11 +385,7 @@ namespace LanDesktop.Controller
                     bool terminalShortcut = DesktopProtocol.SupportsTerminalShortcut(stream.RemoteCertificate);
                     if (supportsFiles) DesktopProtocol.WriteFileTransferHello(stream);
                     if (terminalShortcut) DesktopProtocol.WriteTag(stream, DesktopProtocol.EnableTerminalShortcut);
-                    // A small local window must not permanently discard remote pixels. Older
-                    // hosts supporting viewport-v1 also understand this ordinary upper bound.
-                    if (DesktopProtocol.SupportsViewport(stream.RemoteCertificate))
-                        DesktopProtocol.WriteInput(stream, new DesktopInput(InputKind.Viewport,
-                            DesktopProtocol.MaxDimension, DesktopProtocol.MaxDimension));
+                    bool viewport = DesktopProtocol.SupportsViewport(stream.RemoteCertificate);
                     FileTransfer files;
                     lock (gate)
                     {
@@ -314,8 +393,11 @@ namespace LanDesktop.Controller
                         desktopApproved = true;
                         files = transfers = supportsFiles ? new FileTransfer(stream, writeGate,
                             delegate(Exception ex) { StopSession("文件传输连接已中断。" + ex.Message); },
-                            agentClient: agentFiles) : null;
+                            agentClient: agentFiles, beforePacket: inputs.WriteNext) : null;
                         inputs.Approve();
+                        supportsViewport = viewport;
+                        if (supportsViewport && !requestedViewport.IsEmpty)
+                            inputs.Enqueue(new DesktopInput(InputKind.Viewport, requestedViewport.Width, requestedViewport.Height));
                         message = "正在接收桌面画面…";
                     }
                     ThreadPool.QueueUserWorkItem(delegate { WriteInputs(stream); });
@@ -442,19 +524,12 @@ namespace LanDesktop.Controller
             return DesktopAgentActions.Run(name, arguments, address, frame, inputs, files);
         }
 
-        private void QueueInput(DesktopInput input)
-        {
-            try { inputs.Enqueue(input); }
-            catch (IOException ex) { StopSession(ex.Message); }
-        }
-
         private void WriteInputs(Stream stream)
         {
             try
             {
-                DesktopInput next;
-                while ((next = inputs.Take()) != null)
-                    lock (writeGate) DesktopProtocol.WriteInput(stream, next);
+                while (inputs.WaitForInput())
+                    lock (writeGate) inputs.WriteNext(stream);
             }
             catch (Exception ex) { StopSession("无法向被控端发送键鼠操作。" + ex.Message); }
         }

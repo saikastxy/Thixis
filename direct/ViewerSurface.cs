@@ -21,6 +21,7 @@ namespace LanDesktop.Controller
         private int? paintRate;
         private bool originalPixels;
         private bool localDialogOpen;
+        private bool resetKeyHeld;
 
         public ViewerSurface(Action<DesktopInput> sendInput, Action<GlassAction> tools = null)
         {
@@ -35,7 +36,7 @@ namespace LanDesktop.Controller
             {
                 Tools = new GlassToolbar(this, tools);
                 Tools.Refit();
-                BackColor = Color.White;
+                BackColor = Thixis.Canvas;
             }
         }
 
@@ -51,6 +52,18 @@ namespace LanDesktop.Controller
                 UpdateScrollArea();
                 RefreshLocalCursor();
                 Invalidate();
+            }
+        }
+
+        internal Size RequestedViewport
+        {
+            get
+            {
+                const int max = DesktopProtocol.MaxDimension;
+                if (originalPixels) return new Size(max, max);
+                Size area = ClientSize;
+                if (area.Width < 1 || area.Height < 1) return Size.Empty;
+                return new Size(Math.Min(max, area.Width), Math.Min(max, area.Height));
             }
         }
 
@@ -124,7 +137,7 @@ namespace LanDesktop.Controller
                 (next == null ? Size.Empty : next.Size);
             desktop = next;
             newFrame = next != null;
-            if (sizeChanged && Tools != null) BackColor = next == null ? Color.White : Color.FromArgb(13, 29, 32);
+            if (sizeChanged && Tools != null) BackColor = next == null ? Thixis.Canvas : Color.FromArgb(13, 29, 32);
             if (next == null)
             {
                 rateWindow.Reset();
@@ -357,7 +370,11 @@ namespace LanDesktop.Controller
                 return;
             }
             if ((pressed & e.Button) == 0) return;
-            Pointer(e.Location, true, InputKind.ButtonUp, ButtonCode(e.Button));
+            if (!Pointer(e.Location, true, InputKind.ButtonUp, ButtonCode(e.Button)))
+            {
+                ReleaseInput();
+                return;
+            }
             pressed &= ~e.Button;
             if (pressed == MouseButtons.None)
             {
@@ -405,11 +422,17 @@ namespace LanDesktop.Controller
             base.OnMouseWheel(e);
         }
 
-        public void ReleaseInput()
+        internal void ClearInputState()
         {
             pressed = MouseButtons.None;
             if (Tools != null) Tools.Cancel();
             if (IsHandleCreated && Capture) Capture = false;
+            RefreshLocalCursor();
+        }
+
+        public void ReleaseInput()
+        {
+            ClearInputState();
             if (desktop != null) send(new DesktopInput(InputKind.ReleaseAll));
         }
 
@@ -427,6 +450,7 @@ namespace LanDesktop.Controller
         protected override void OnLostFocus(EventArgs e)
         {
             base.OnLostFocus(e);
+            resetKeyHeld = false;
             ReleaseInput();
         }
 
@@ -442,10 +466,23 @@ namespace LanDesktop.Controller
             return message == 0x0100 || message == 0x0101 || message == 0x0104 || message == 0x0105;
         }
 
+        internal bool HandleResetKey(Keys modifiers, bool down)
+        {
+            if (Tools == null) return false;
+            if (!resetKeyHeld)
+            {
+                const Keys chord = Keys.Control | Keys.Shift;
+                if (!down || (modifiers & chord) != chord) return false;
+                Tools.Run(GlassAction.ResetInput);
+            }
+            resetKeyHeld = down;
+            return true;
+        }
+
         public override bool PreProcessMessage(ref Message m)
         {
             // Let WndProc receive Tab, arrows, and system keys as well as ordinary typing.
-            if (!localDialogOpen && desktop != null && KeyboardMessage(m.Msg)) return false;
+            if (!localDialogOpen && KeyboardMessage(m.Msg) && (desktop != null || m.WParam == (IntPtr)Keys.F12)) return false;
             return base.PreProcessMessage(ref m);
         }
 
@@ -458,16 +495,23 @@ namespace LanDesktop.Controller
                 m.Result = (IntPtr)1;
                 return;
             }
-            if (!localDialogOpen && desktop != null && Focused && KeyboardMessage(m.Msg))
+            if (!localDialogOpen && Focused && KeyboardMessage(m.Msg))
             {
                 int key = m.WParam.ToInt32();
+                bool down = m.Msg == 0x0100 || m.Msg == 0x0104;
+                if (key == (int)Keys.F12 && HandleResetKey(ModifierKeys, down))
+                {
+                    m.Result = IntPtr.Zero;
+                    return;
+                }
+                if (desktop == null) { base.WndProc(ref m); return; }
                 long bits = m.LParam.ToInt64();
                 bool extended = (bits & (1L << 24)) != 0;
                 if (key == 0x10) key = ((bits >> 16) & 255) == 0x36 ? 0xa1 : 0xa0;
                 if (key == 0x11) key = extended ? 0xa3 : 0xa2;
                 if (key == 0x12) key = extended ? 0xa5 : 0xa4;
                 if (key >= 1 && key <= 254)
-                    send(new DesktopInput(m.Msg == 0x0100 || m.Msg == 0x0104 ? InputKind.KeyDown : InputKind.KeyUp,
+                    send(new DesktopInput(down ? InputKind.KeyDown : InputKind.KeyUp,
                         0, 0, key));
                 m.Result = IntPtr.Zero;
                 return;

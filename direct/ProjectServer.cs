@@ -9,12 +9,29 @@ using LanDesktop.Controller;
 
 namespace LanDesktop.Direct
 {
-    // Alternative to HostShare on the same port. No desktop capture, input,
-    // terminal, or legacy transfer handlers are created for a project connection.
+    // Independent of desktop capture, input and file transfer. An empty grant set
+    // is valid when the desktop starts before the user has chosen any folders.
     internal sealed class ProjectServer : IDisposable
     {
+        private sealed class GrantSet
+        {
+            public readonly string Code = ProjectProtocol.NewCode();
+            public readonly ProjectFiles[] Projects;
+
+            public GrantSet(IEnumerable<ProjectFiles> projects)
+            {
+                var accepted = new List<ProjectFiles>();
+                foreach (var project in projects)
+                {
+                    ProjectFiles.CheckGrant(accepted, project);
+                    accepted.Add(project);
+                }
+                Projects = accepted.ToArray();
+            }
+        }
+
         private readonly LanSubnet local;
-        private readonly ProjectFiles[] grants;
+        private volatile GrantSet grants;
         private readonly TcpListener listener;
         private readonly X509Certificate2 certificate;
         private readonly Mutex instance;
@@ -23,7 +40,7 @@ namespace LanDesktop.Direct
         private readonly HashSet<uint> pending = new HashSet<uint>();
         private readonly FailedAttempts failures = new FailedAttempts();
         private readonly Stopwatch age = Stopwatch.StartNew();
-        public readonly string Code = ProjectProtocol.NewCode();
+        public string Code { get { return grants.Code; } }
         private volatile bool stopped;
         public bool Stopped { get { return stopped; } }
 
@@ -40,24 +57,17 @@ namespace LanDesktop.Direct
             }
         }
 
-        public ProjectServer(LanSubnet local, ProjectFiles[] projects)
+        public ProjectServer(LanSubnet local, IEnumerable<ProjectFiles> projects)
         {
             this.local = local;
-            var accepted = new List<ProjectFiles>();
-            foreach (var project in projects)
-            {
-                ProjectFiles.CheckGrant(accepted, project);
-                accepted.Add(project);
-            }
-            if (accepted.Count == 0) throw new ArgumentException("请至少添加一个项目。");
-            grants = accepted.ToArray();
+            grants = new GrantSet(projects);
             bool first;
-            instance = new Mutex(false, @"Local\LanDesktop.ConsoleShare", out first);
+            instance = new Mutex(false, HostDesktop.SharePrefix + "ProjectShare", out first);
             try
             {
-                if (!first) throw new InvalidOperationException("请先停止本机正在运行的共享。");
+                if (!first) throw new InvalidOperationException("本机已有其他窗口在共享 Agent 项目。");
                 certificate = DesktopProtocol.CreateCertificate();
-                listener = new TcpListener(new IPAddress(Ipv4.Bytes(local.Address)), DesktopProtocol.Port);
+                listener = new TcpListener(new IPAddress(Ipv4.Bytes(local.Address)), ProjectProtocol.Port);
                 listener.ExclusiveAddressUse = true;
                 listener.Start(8);
                 new Thread(Listen) { IsBackground = true, Name = "Thixis project listener" }.Start();
@@ -71,31 +81,45 @@ namespace LanDesktop.Direct
             }
         }
 
-        private bool Authorized(uint address)
+        // Replace the code and grants together. Even a peer still authenticating
+        // against the previous code must never see the next list of folders.
+        public void ReplaceProjects(IEnumerable<ProjectFiles> projects)
         {
-            return !stopped && HostDesktop.Available() && NetworkSnapshot.Read().CanConnectVia(address, local);
+            var next = new GrantSet(projects);
+            lock (gate)
+            {
+                if (stopped) throw new InvalidOperationException("项目共享已停止。");
+                grants = next;
+                foreach (var peer in peers.Keys) peer.Close();
+            }
         }
 
-        private void Serve(TcpClient peer, uint address)
+        private bool Authorized(uint address, GrantSet snapshot)
+        {
+            return HostDesktop.Available() && NetworkSnapshot.Read().CanConnectVia(address, local) &&
+                !stopped && grants == snapshot;
+        }
+
+        private void Serve(TcpClient peer, uint address, GrantSet snapshot)
         {
             bool authenticated = false;
             try
             {
-                if (!Authorized(address)) return;
+                if (!Authorized(address, snapshot)) return;
                 peer.NoDelay = true;
                 peer.ReceiveTimeout = peer.SendTimeout = 7000;
-                using (var stream = ControlCode.OpenHost(peer.GetStream(), certificate, ProjectProtocol.Key(Code)))
+                using (var stream = ControlCode.OpenHost(peer.GetStream(), certificate, ProjectProtocol.Key(snapshot.Code)))
                 {
                     string ip = Ipv4.Format(address);
                     lock (gate)
                     {
-                        if (stopped) return;
+                        if (stopped || grants != snapshot) return;
                         authenticated = true;
                         pending.Remove(address);
                         peers[peer] = ip + "　正在选择";
                     }
                     peer.ReceiveTimeout = 30000;
-                    new ProjectSession(grants).Serve(stream, () => Authorized(address), delegate(ProjectFiles selected)
+                    new ProjectSession(snapshot.Projects).Serve(stream, () => Authorized(address, snapshot), delegate(ProjectFiles selected)
                     {
                         lock (gate) peers[peer] = ip + "　" + selected.Name;
                     });
@@ -114,7 +138,7 @@ namespace LanDesktop.Direct
                     if (!authenticated)
                     {
                         pending.Remove(address);
-                        failures.Record(address, age.ElapsedMilliseconds);
+                        if (grants == snapshot) failures.Record(address, age.ElapsedMilliseconds);
                     }
                     peers.Remove(peer);
                     Monitor.PulseAll(gate);
@@ -135,7 +159,8 @@ namespace LanDesktop.Direct
                         if (stopped || peers.Count >= 8 || !failures.CanTry(address, age.ElapsedMilliseconds) ||
                             !pending.Add(address)) { peer.Close(); continue; }
                         peers.Add(peer, null);
-                        if (!ThreadPool.QueueUserWorkItem(delegate { Serve(peer, address); }))
+                        GrantSet snapshot = grants;
+                        if (!ThreadPool.QueueUserWorkItem(delegate { Serve(peer, address, snapshot); }))
                         {
                             peers.Remove(peer);
                             pending.Remove(address);
@@ -151,7 +176,6 @@ namespace LanDesktop.Direct
                 Dispose();
                 lock (gate) { while (peers.Count != 0) Monitor.Wait(gate); }
                 certificate.Dispose();
-                instance.Dispose();
             }
         }
 
@@ -163,6 +187,7 @@ namespace LanDesktop.Direct
                 stopped = true;
                 listener.Stop();
                 foreach (var peer in peers.Keys) peer.Close();
+                instance.Dispose();
             }
         }
     }

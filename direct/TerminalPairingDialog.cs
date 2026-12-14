@@ -62,7 +62,7 @@ namespace LanDesktop.Direct
             submit.Click += delegate {
                 string error = InputError(host, Address, Code);
                 if (error == null) DialogResult = DialogResult.OK;
-                else { hint.ForeColor = Color.Firebrick; hint.Text = error; }
+                else { hint.ForeColor = Thixis.Alert; hint.Text = error; }
             };
             Shown += delegate { if (Address.Length == 0) address.Focus(); else password.Focus(); };
         }

@@ -14,6 +14,7 @@ namespace LanDesktop.Direct
 {
     internal static class HostDesktop
     {
+        internal const string SharePrefix = @"Local\LanDesktop.";
         private static readonly int Session = Process.GetCurrentProcess().SessionId;
 
         [DllImport("kernel32.dll")]
@@ -82,9 +83,10 @@ namespace LanDesktop.Direct
             }
         }
 
-        public void Encode(MemoryStream jpeg, IntPtr pixels, int stride, Bitmap frame)
+        public void Encode(MemoryStream jpeg, IntPtr pixels, int stride, Bitmap frame, int motionLevel = 0)
         {
-            for (int level = qualityIndex; level < Qualities.Length; level++)
+            int start = Math.Max(qualityIndex, motionLevel);
+            for (int level = start; level < Qualities.Length; level++)
             {
                 uint size;
                 if (compressor != IntPtr.Zero)
@@ -115,8 +117,9 @@ namespace LanDesktop.Direct
                 {
                     // Dense images can hit the packet limit. Keep the pixel grid
                     // and restore quality as soon as the content is smaller again.
-                    qualityIndex = level == qualityIndex && level > 0 && size < DesktopProtocol.MaxFrameBytes / 2
-                        ? level - 1 : level;
+                    // A temporary motion setting must not lower the next still frame's quality.
+                    if (level > start) qualityIndex = level;
+                    else if (qualityIndex > 0 && size < DesktopProtocol.MaxFrameBytes / 2) qualityIndex--;
                     return;
                 }
             }
@@ -140,6 +143,8 @@ namespace LanDesktop.Direct
         private int previousLength;
         private Size previousSize;
         private long lastEncodedAt;
+        private bool needsDetail;
+        private static readonly long DetailDelay = Stopwatch.Frequency / 5;
         private static readonly long RefreshInterval = 5 * Stopwatch.Frequency;
 
         [DllImport("msvcrt.dll", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
@@ -181,6 +186,8 @@ namespace LanDesktop.Direct
             IntPtr from, int fromX, int fromY, int fromWidth, int fromHeight, uint rasterOp);
         [DllImport("gdi32.dll")]
         private static extern int SetStretchBltMode(IntPtr dc, int mode);
+        [DllImport("gdi32.dll")]
+        private static extern bool SetBrushOrgEx(IntPtr dc, int x, int y, IntPtr previous);
         [StructLayout(LayoutKind.Sequential)]
         private struct CursorInfo
         {
@@ -266,7 +273,6 @@ namespace LanDesktop.Direct
                 if (originalBitmap == IntPtr.Zero) throw new IOException("无法选择桌面画面缓冲区。");
                 stride = (width * 3 + 3) & ~3;
                 frame = new Bitmap(width, height, stride, PixelFormat.Format24bppRgb, pixels);
-                SetStretchBltMode(memoryDc, 4); // HALFTONE
             }
             catch { ReleaseFrame(); throw; }
         }
@@ -288,42 +294,63 @@ namespace LanDesktop.Direct
             return new Size(width, Math.Min(height, DesktopProtocol.MaxPixels / width));
         }
 
-        public bool Capture(MemoryStream jpeg, Size maxSize, out int width, out int height, IntPtr transferWindow)
+        internal bool FastScale(long now)
+        {
+            return needsDetail && now - lastEncodedAt < DetailDelay;
+        }
+
+        public bool Capture(MemoryStream jpeg, Size maxSize, out int width, out int height, IntPtr transferWindow,
+            bool slowLink)
         {
             HostDesktop.RequireAvailable();
             Rectangle screen = Screen.PrimaryScreen.Bounds;
             Size target = CaptureSize(screen.Size, maxSize);
             width = target.Width;
             height = target.Height;
+            // Use one timestamp for scaling and encoding. Crossing the detail deadline
+            // during a blit must not mark a fast sample as the final filtered frame.
+            long now = Stopwatch.GetTimestamp();
             IntPtr source = GetDC(IntPtr.Zero);
             if (source == IntPtr.Zero) throw new IOException("无法读取主显示器。");
             try
             {
                 PrepareFrame(source, width, height);
                 const uint copy = 0x40cc0020; // SRCCOPY | CAPTUREBLT
-                bool copied = width == screen.Width && height == screen.Height
-                    ? BitBlt(memoryDc, 0, 0, width, height, source, screen.X, screen.Y, copy)
-                    : StretchBlt(memoryDc, 0, 0, width, height, source, screen.X, screen.Y,
+                bool copied;
+                if (width == screen.Width && height == screen.Height)
+                    copied = BitBlt(memoryDc, 0, 0, width, height, source, screen.X, screen.Y, copy);
+                else
+                {
+                    // HALFTONE visits every source pixel. During continuous motion use
+                    // COLORONCOLOR, then restore filtered text once the image settles.
+                    bool fast = FastScale(now);
+                    SetStretchBltMode(memoryDc, fast ? 3 : 4);
+                    if (!fast) SetBrushOrgEx(memoryDc, 0, 0, IntPtr.Zero);
+                    copied = StretchBlt(memoryDc, 0, 0, width, height, source, screen.X, screen.Y,
                         screen.Width, screen.Height, copy);
+                }
                 if (!copied) throw new Win32Exception(Marshal.GetLastWin32Error());
                 PaintCursor(memoryDc, screen, (double)width / screen.Width, transferWindow);
                 if (!GdiFlush()) throw new IOException("无法完成本帧的桌面采集。");
             }
             finally { ReleaseDC(IntPtr.Zero, source); }
-            return EncodeChangedFrame(jpeg, pixels, stride, frame, Stopwatch.GetTimestamp());
+            return EncodeChangedFrame(jpeg, pixels, stride, frame, now, slowLink);
         }
 
-        internal bool EncodeChangedFrame(MemoryStream jpeg, IntPtr source, int rowBytes, Bitmap image, long now)
+        internal bool EncodeChangedFrame(MemoryStream jpeg, IntPtr source, int rowBytes, Bitmap image, long now,
+            bool slowLink = false)
         {
             int bytes = checked(rowBytes * image.Height);
             UIntPtr length = new UIntPtr(checked((uint)bytes));
-            // Compare after drawing the cursor. A periodic full frame keeps an idle
-            // session alive on viewers with a read timeout and refreshes JPEG quality.
-            if (previousPixels != IntPtr.Zero && image.Size == previousSize && previousLength == bytes &&
-                now - lastEncodedAt < RefreshInterval && memcmp(previousPixels, source, length) == 0)
-                return false;
-
-            encoder.Encode(jpeg, source, rowBytes, image);
+            // Keep full chroma while moving. Refine the last frame once after motion
+            // stops, then return to the five-second keepalive on an idle desktop.
+            long elapsed = now - lastEncodedAt;
+            bool sameSize = previousPixels != IntPtr.Zero && image.Size == previousSize && previousLength == bytes;
+            bool unchanged = sameSize && memcmp(previousPixels, source, length) == 0;
+            if (unchanged && elapsed < (needsDetail ? DetailDelay : RefreshInterval)) return false;
+            bool moving = sameSize && !unchanged && elapsed < DetailDelay;
+            encoder.Encode(jpeg, source, rowBytes, image, moving ? (slowLink ? 2 : 1) : 0);
+            needsDetail = moving;
             if (previousLength != bytes)
             {
                 IntPtr next = Marshal.AllocHGlobal(bytes);
@@ -331,7 +358,7 @@ namespace LanDesktop.Direct
                 previousPixels = next;
                 previousLength = bytes;
             }
-            memcpy(previousPixels, source, length);
+            if (!unchanged) memcpy(previousPixels, source, length);
             previousSize = image.Size;
             lastEncodedAt = now;
             return true;
@@ -345,6 +372,7 @@ namespace LanDesktop.Direct
             if (dib != IntPtr.Zero) { DeleteObject(dib); dib = IntPtr.Zero; }
             if (previousPixels != IntPtr.Zero) { Marshal.FreeHGlobal(previousPixels); previousPixels = IntPtr.Zero; }
             previousLength = 0;
+            needsDetail = false;
             pixels = IntPtr.Zero;
         }
 
@@ -446,10 +474,9 @@ namespace LanDesktop.Direct
 
         private void Release()
         {
-            foreach (int key in keys) Key(key, false);
-            foreach (int button in buttons) Mouse(ButtonFlag(button, false), 0);
-            keys.Clear();
-            buttons.Clear();
+            // Retry failed key-up or button-up events on the next reset or disconnect.
+            keys.RemoveWhere(key => Key(key, false));
+            buttons.RemoveWhere(button => Mouse(ButtonFlag(button, false), 0));
         }
 
         public void Close()
@@ -476,7 +503,7 @@ namespace LanDesktop.Direct
             lock (gate)
             {
                 if (closed) throw new OperationCanceledException();
-                if (paused) return;
+                if (paused && input.Kind != InputKind.ReleaseAll) return;
                 HostDesktop.RequireAvailable();
                 if (input.Kind == InputKind.ReleaseAll)
                 {

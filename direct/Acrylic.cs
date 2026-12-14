@@ -5,6 +5,7 @@ using System.Drawing.Imaging;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 [assembly: AssemblyProduct("Thixis")]
 [assembly: AssemblyTitle("Thixis")]
@@ -13,14 +14,50 @@ namespace LanDesktop.Direct
 {
     internal static class Thixis
     {
-        public static readonly Color Ink = Art.Ink;
-        public static readonly Color Muted = Color.FromArgb(76, 104, 106);
-        public static readonly Color Blue = Color.FromArgb(0, 114, 111);
-        public static readonly Color Lake = Color.FromArgb(0, 166, 157);
-        public static readonly Color Line = Color.FromArgb(192, 217, 215);
-        public static readonly Color Alert = Color.FromArgb(180, 43, 55);
-        public static readonly Color Ready = Color.FromArgb(0, 122, 97);
+        // Read the application preference once so every window in a session
+        // uses the same colors, including the cached acrylic backdrop.
+        public static readonly bool Dark = UseDarkTheme();
+        public static readonly Color Canvas = Dark ? Color.FromArgb(15, 23, 26) : Color.White;
+        public static readonly Color Card = Dark ? Color.FromArgb(25, 37, 41) : Color.White;
+        public static readonly Color Input = Dark ? Color.FromArgb(16, 28, 32) : Color.White;
+        public static readonly Color Selection = Dark ? Color.FromArgb(30, 69, 70) : Color.FromArgb(222, 247, 241);
+        public static readonly Color Ink = Dark ? Color.FromArgb(232, 245, 244) : Art.Ink;
+        public static readonly Color Muted = Dark ? Color.FromArgb(169, 193, 193) : Color.FromArgb(76, 104, 106);
+        public static readonly Color Blue = Dark ? Color.FromArgb(100, 227, 212) : Color.FromArgb(0, 114, 111);
+        public static readonly Color Lake = Dark ? Color.FromArgb(49, 207, 191) : Color.FromArgb(0, 166, 157);
+        public static readonly Color Line = Dark ? Color.FromArgb(68, 96, 99) : Color.FromArgb(192, 217, 215);
+        public static readonly Color Alert = Dark ? Color.FromArgb(255, 156, 165) : Color.FromArgb(180, 43, 55);
+        public static readonly Color Ready = Dark ? Color.FromArgb(111, 226, 183) : Color.FromArgb(0, 122, 97);
         public static readonly Icon AppIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+
+        private static bool UseDarkTheme()
+        {
+            if (SystemInformation.HighContrast) return SystemColors.Window.GetBrightness() < .5f;
+            try
+            {
+                return Object.Equals(Registry.GetValue(
+                    @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+                    "AppsUseLightTheme", 1), 0);
+            }
+            catch (UnauthorizedAccessException) { return false; }
+            catch (System.Security.SecurityException) { return false; }
+            catch (System.IO.IOException) { return false; }
+        }
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
+
+        [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+        public static extern int SetWindowTheme(IntPtr window, string app, string classes);
+
+        public static void StyleTitleBar(IntPtr window)
+        {
+            if (!Dark || SystemInformation.HighContrast) return;
+            int enable = 1;
+            // DWMWA_USE_IMMERSIVE_DARK_MODE was 19 on early Windows 10 builds.
+            if (DwmSetWindowAttribute(window, 20, ref enable, sizeof(int)) != 0)
+                DwmSetWindowAttribute(window, 19, ref enable, sizeof(int));
+        }
 
         [DllImport("user32.dll")]
         private static extern bool SystemParametersInfo(uint action, uint param, out int result, uint flags);
@@ -37,7 +74,7 @@ namespace LanDesktop.Direct
 
         public static void Style(Control control)
         {
-            if (control is Panel || control is Label || control is CheckBox || control is RadioButton)
+            if (control is Panel || control is UserControl || control is Label)
                 control.BackColor = Color.Transparent;
             LinkLabel link = control as LinkLabel;
             if (link != null)
@@ -45,13 +82,18 @@ namespace LanDesktop.Direct
                 link.LinkBehavior = LinkBehavior.HoverUnderline;
                 link.LinkColor = link.VisitedLinkColor = Blue;
                 link.ActiveLinkColor = Ink;
+                link.DisabledLinkColor = Muted;
             }
             TextBox input = control as TextBox;
-            if (input != null && input.BorderStyle != BorderStyle.None)
+            if (input != null || control is ListControl || control is ListView)
             {
-                input.BorderStyle = BorderStyle.FixedSingle;
-                input.ForeColor = Ink;
-                input.BackColor = input.ReadOnly ? Color.FromArgb(245, 251, 250) : Color.White;
+                control.ForeColor = Ink;
+                control.BackColor = Input;
+                if (input != null && input.BorderStyle != BorderStyle.None)
+                {
+                    input.BorderStyle = BorderStyle.FixedSingle;
+                    if (input.ReadOnly) input.BackColor = Dark ? Card : Color.FromArgb(245, 251, 250);
+                }
             }
             foreach (Control child in control.Controls) Style(child);
         }
@@ -80,8 +122,14 @@ namespace LanDesktop.Direct
             Icon = Thixis.AppIcon;
             DoubleBuffered = true;
             ResizeRedraw = true;
-            BackColor = Color.White;
+            BackColor = Thixis.Canvas;
             ForeColor = Thixis.Ink;
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            Thixis.StyleTitleBar(Handle);
         }
 
         protected TableLayoutPanel MainLayout(string role, Label status)
@@ -144,26 +192,28 @@ namespace LanDesktop.Direct
             e.Graphics.DrawImageUnscaled(backdrop, 0, 0);
         }
 
-        // Composite the panel once on white so transparent child controls can
+        // Composite the panel once so transparent child controls can
         // reuse its shadow without repeatedly painting every layer.
         private static Bitmap Acrylic(Size size, Rectangle panel, float s, bool main)
         {
             Bitmap result = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppPArgb);
             using (var g = Graphics.FromImage(result))
             {
-                g.Clear(Color.White);
+                g.Clear(Thixis.Canvas);
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 float radius = (main ? 22 : 14) * s;
                 int spread = main ? 18 : 7;
+                Color shade = Thixis.Dark ? Color.Black : Color.FromArgb(22, 70, 69);
+                Color rim = Thixis.Dark ? Color.FromArgb(47, 68, 72) : Color.FromArgb(226, 238, 237);
                 for (int i = spread; i >= 0; i--)
                 {
                     float d = i * s;
                     var shadow = RectangleF.Inflate(panel, d, d);
                     shadow.Offset(0, (main ? 5 : 2) * s);
                     int alpha = 1 + (int)(4 * Math.Pow(1 - (double)i / spread, 2));
-                    Art.Tile(g, shadow, radius + d, Color.FromArgb(alpha, 22, 70, 69), Color.Transparent, 0);
+                    Art.Tile(g, shadow, radius + d, Color.FromArgb(alpha, shade), Color.Transparent, 0);
                 }
-                Art.Tile(g, panel, radius, Color.White, Color.FromArgb(226, 238, 237), s);
+                Art.Tile(g, panel, radius, Thixis.Card, rim, s);
             }
             return result;
         }
@@ -202,7 +252,7 @@ namespace LanDesktop.Direct
             float s = g.DpiX / 96f;
             float cy = Height / 2f;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            Art.Mark(g, 6 * s, cy - 20 * s, 40 * s);
+            Art.Mark(g, 6 * s, cy - 20 * s, 40 * s, Thixis.Ink);
             var flags = TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine;
             using (var face = new Font("Segoe UI", 23, FontStyle.Bold))
             using (var role = new Font(Font.FontFamily, 11, FontStyle.Bold))

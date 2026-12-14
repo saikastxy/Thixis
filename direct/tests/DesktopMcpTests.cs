@@ -47,7 +47,7 @@ internal static class DesktopMcpTests
                 ControlCode.OpenHost(hostTransport, cert, code);
         }
 
-        public DesktopInput ReadInput(FileTransfer files = null)
+        public DesktopInput ReadInput(FileTransfer files = null, bool includeViewport = false)
         {
             for (;;)
             {
@@ -55,8 +55,24 @@ internal static class DesktopMcpTests
                 if (tag == DesktopProtocol.EnableFileTransfer || tag == DesktopProtocol.EnableTerminalShortcut) continue;
                 if (files != null && FileTransfer.IsPacket(tag)) { files.ReadPacket(tag); continue; }
                 var input = DesktopProtocol.ReadInput(Wire, tag);
-                if (input.Kind != InputKind.Viewport) return input;
+                if (includeViewport || input.Kind != InputKind.Viewport) return input;
             }
+        }
+
+        public void CheckControlsBeforeFrame()
+        {
+            var surface = (ViewerSurface)viewer.Controls[0];
+            surface.Tools.Update("waiting", true, true, false, false);
+            surface.Tools.Run(GlassAction.ResetInput);
+            Check(ReadInput().Kind == InputKind.ReleaseAll, "reset reaches the TLS peer before the first image");
+            surface.Tools.Run(GlassAction.Pixels);
+            var full = ReadInput(includeViewport: true);
+            Check(full.Kind == InputKind.Viewport && full.X == DesktopProtocol.MaxDimension &&
+                full.Y == DesktopProtocol.MaxDimension, "100% requests all remote pixels");
+            surface.Tools.Run(GlassAction.Pixels);
+            var fit = ReadInput(includeViewport: true);
+            Check(fit.Kind == InputKind.Viewport && fit.X == surface.ClientSize.Width &&
+                fit.Y == surface.ClientSize.Height, "fit requests window-sized frames");
         }
 
         public void Dispose()
@@ -97,6 +113,7 @@ internal static class DesktopMcpTests
         string id = null;
         Check(SpinWait.SpinUntil(() => (id = client.Find(target)) != null, 5000), "Approved target missing: " + target);
         Check(Failed(client.Call("desktop_screenshot", new { session = id })), "Screenshot before first frame");
+        host.CheckControlsBeforeFrame();
         DesktopProtocol.WriteFrame(host.Wire, 13, 9, jpeg);
         Dictionary<string, object> image = null;
         Check(SpinWait.SpinUntil(delegate {

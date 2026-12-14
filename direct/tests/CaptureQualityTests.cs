@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using LanDesktop.Direct;
 
@@ -130,6 +131,20 @@ internal static class CaptureQualityTests
                 Check(capture.EncodeChangedFrame(jpeg, pixels, 48, tall, 6 * second), "Single pixel change was lost");
                 Check(!capture.EncodeChangedFrame(jpeg, pixels, 48, tall, 7 * second), "Changed frame did not become the new baseline");
                 Check(capture.EncodeChangedFrame(jpeg, pixels, 96, wide, 8 * second), "Geometry change was lost");
+                Marshal.WriteByte(pixels, 3, 160);
+                long moved = 8 * second + second / 60;
+                Check(capture.EncodeChangedFrame(jpeg, pixels, 96, wide, moved, true) && HasFullChroma(jpeg.ToArray()),
+                    "Motion frame keeps 4:4:4 on a slow link");
+                byte[] preview = jpeg.ToArray();
+                Check(capture.FastScale(moved + second / 10) &&
+                    !capture.EncodeChangedFrame(jpeg, pixels, 96, wide, moved + second / 10),
+                    "No extra frame during the brief motion pause");
+                long settled = moved + second / 5;
+                Check(!capture.FastScale(settled) && capture.EncodeChangedFrame(jpeg, pixels, 96, wide, settled, true) &&
+                    !preview.SequenceEqual(jpeg.ToArray()),
+                    "An unchanged final frame is refined even when the link was slow");
+                Check(!capture.EncodeChangedFrame(jpeg, pixels, 96, wide, settled + second),
+                    "Only one refinement is sent");
             }
         }
         finally { Marshal.FreeHGlobal(pixels); }

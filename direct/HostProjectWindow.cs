@@ -7,25 +7,29 @@ namespace LanDesktop.Direct
 {
     internal sealed class HostProjectWindow : ProjectWindow
     {
-        private readonly LanSubnet local;
-        private readonly List<ProjectFiles> grants = new List<ProjectFiles>();
+        private readonly ProjectSharing sharing;
+        private readonly Action<bool> setLocalDialogOpen;
+        private readonly Func<IntPtr, bool> acceptsInput;
         private readonly Button add = new AcrylicButton("添加文件夹", Glyph.Folder);
         private readonly Button change = new AcrylicButton("允许读写", Glyph.Shield);
         private readonly Button remove = new AcrylicButton("移除项目", Glyph.None);
         private readonly Button copy = new AcrylicButton("复制项目码", Glyph.Copy);
         private readonly AcrylicButton share = new AcrylicButton("开始项目共享", Glyph.Share, true);
+        private readonly CheckBox keep = new AcrylicCheckBox { Text = "停止桌面后继续共享项目", Anchor = AnchorStyles.Left };
         private readonly TextBox code = new TextBox { ReadOnly = true, AccessibleName = "项目码" };
         private readonly Label connections;
         private readonly ToolTip details = new ToolTip();
-        private ProjectServer server;
 
-        public HostProjectWindow(LanSubnet local)
+        public HostProjectWindow(LanSubnet local, ProjectSharing sharing, Action<bool> setLocalDialogOpen,
+            Func<IntPtr, bool> acceptsInput)
             : base("共享 Agent 项目", 1, "添加允许访问的项目文件夹，默认只读。", 36, 0, 49, 36, 44, 56, 50)
         {
-            this.local = local;
+            this.sharing = sharing;
+            this.setLocalDialogOpen = setLocalDialogOpen;
+            this.acceptsInput = acceptsInput;
             Card.Controls.Add(Caption("共享项目　·　" + Ipv4.Format(local.Address), true), 0, 0);
             Card.Controls.Add(Actions(add, change, remove), 0, 2);
-            Card.Controls.Add(Caption("项目码　·　每次开始共享时生成，停止后失效", true), 0, 3);
+            Card.Controls.Add(Caption("项目码　·　更改清单或权限会断开项目连接并生成新码", true), 0, 3);
             var codeRow = Thixis.Row(100, -148);
             codeRow.Controls.Add(new Field(code, Glyph.Key, "开始共享后显示"), 0, 0);
             copy.Dock = DockStyle.Fill;
@@ -34,102 +38,150 @@ namespace LanDesktop.Direct
             Card.Controls.Add(codeRow, 0, 4);
             connections = Caption("");
             Card.Controls.Add(connections, 0, 5);
-            Card.Controls.Add(Actions(share), 0, 6);
-            add.Click += delegate { AddFolder(); };
+            var actions = Thixis.Row(52, 48);
+            share.Dock = DockStyle.Fill;
+            share.Margin = new Padding(0, 8, 0, 0);
+            keep.Margin = new Padding(14, 8, 0, 0);
+            actions.Controls.Add(share, 0, 0);
+            actions.Controls.Add(keep, 1, 0);
+            Card.Controls.Add(actions, 0, 6);
+            keep.CheckedChanged += delegate
+            {
+                if (keep.Checked == sharing.KeepAfterDesktop) return;
+                if (LocalAction()) sharing.SetKeepAfterDesktop(keep.Checked);
+                else keep.Checked = sharing.KeepAfterDesktop;
+            };
+            add.Click += delegate { AddFolder(HostInput.RemoteMessageTag(), SelectFolder); };
             remove.Click += delegate
             {
                 int index = Projects.SelectedIndex;
-                if (index < 0 || server != null) return;
+                if (index < 0 || !LocalAction()) return;
+                var grants = new List<ProjectFiles>(sharing.Projects);
                 grants.RemoveAt(index);
-                Projects.Items.RemoveAt(index);
-                if (grants.Count != 0) Projects.SelectedIndex = Math.Min(index, grants.Count - 1);
-                UpdateButtons();
+                try { Apply(grants, Math.Min(index, grants.Count - 1), "已移除项目。"); }
+                catch (Exception ex) { Report(ex.Message, true); }
             };
             change.Click += delegate
             {
                 int index = Projects.SelectedIndex;
-                if (index < 0 || server != null) return;
+                if (index < 0 || !LocalAction()) return;
+                var grants = new List<ProjectFiles>(sharing.Projects);
                 var old = grants[index];
                 try
                 {
                     var grant = new ProjectFiles(old.Root, !old.ReadOnly);
                     grants[index] = grant;
-                    Projects.Items[index] = new Row(grant.Name, grant.Root, grant.ReadOnly);
-                    UpdateButtons();
-                    Report(grant.ReadOnly ? "已设为只读。" : "已允许直接保存文件和交接记录，请确认该目录可供协作。");
+                    Apply(grants, index, grant.ReadOnly ? "已设为只读。" : "已允许直接保存文件和交接记录。");
                 }
                 catch (Exception ex) { Report(ex.Message, true); }
             };
             Projects.SelectedIndexChanged += delegate { UpdateButtons(); };
             copy.Click += delegate
             {
-                if (server == null) return;
-                try { Clipboard.SetText(server.Code); Report("项目码已复制，请仅交给受信任的协作者。"); }
+                if (sharing.Server == null || !LocalAction()) return;
+                try { Clipboard.SetText(sharing.Server.Code); Report("项目码已复制，请仅交给受信任的协作者。"); }
                 catch (Exception) { Report("复制失败，请手动复制项目码。", true); }
             };
             share.Click += delegate
             {
-                if (server != null) { StopSharing("已停止共享，原项目码和所有连接均已失效。"); return; }
+                if (!LocalAction()) return;
                 try
                 {
-                    HostDesktop.RequireAvailable();
-                    server = new ProjectServer(local, grants.ToArray());
-                    code.Text = server.Code;
-                    Brand.State("共享中", Thixis.Ready);
-                    UpdateButtons();
-                    RefreshPeers();
-                    RefreshTimer.Start();
-                    Report("将上方 IP 和项目码交给控制端。连接仅提供项目文件和上下文。");
+                    if (sharing.WithDesktop)
+                    {
+                        sharing.ResetCode();
+                        Report("已断开项目连接并生成新项目码，桌面共享继续。");
+                    }
+                    else if (sharing.Server != null) sharing.Stop();
+                    else sharing.Start(local, false);
                 }
-                catch (Exception ex) { StopSharing("无法开始项目共享。" + ex.Message, true); }
+                catch (Exception ex) { Report("无法更新项目共享。" + ex.Message, true); }
             };
             RefreshTimer.Tick += delegate { RefreshPeers(); };
-            FormClosed += delegate { if (server != null) server.Dispose(); details.Dispose(); };
-            StopSharing("只共享项目文件，不开放屏幕、键鼠或终端。");
+            sharing.Changed += RefreshState;
+            FormClosed += delegate { sharing.Changed -= RefreshState; details.Dispose(); };
+            ShowGrants(0);
+            RefreshState();
         }
 
-        private void AddFolder()
+        private bool LocalAction()
         {
-            if (server != null) return;
-            using (var dialog = new FolderBrowserDialog { Description = "选择可供 Agent 访问的项目根目录", ShowNewFolderButton = false })
+            if (HostInput.RemoteMessageTag() == IntPtr.Zero) return true;
+            Report("此操作请在被控端本机完成。", true);
+            return false;
+        }
+
+        private string SelectFolder()
+        {
+            using (var dialog = new FolderBrowserDialog { Description = "选择要以只读方式共享给 Agent 的项目文件夹", ShowNewFolderButton = false })
+                return dialog.ShowDialog(this) == DialogResult.OK ? dialog.SelectedPath : null;
+        }
+
+        internal void AddFolder(IntPtr tag, Func<string> selectFolder)
+        {
+            const string retry = "桌面连接已变化，请重新选择项目文件夹。";
+            if (!acceptsInput(tag)) { Report(retry, true); return; }
+            try
             {
-                if (dialog.ShowDialog(this) != DialogResult.OK) return;
-                try { AddProject(dialog.SelectedPath); }
-                catch (Exception ex) { Report(ex.Message, true); }
+                // Keep a locally opened picker private. A viewer needs input throughout its own picker.
+                bool local = tag == IntPtr.Zero;
+                string path;
+                if (local) setLocalDialogOpen(true);
+                try { path = selectFolder(); }
+                finally { if (local) setLocalDialogOpen(false); }
+                if (path == null) return;
+                if (!acceptsInput(tag)) { Report(retry, true); return; }
+                AddProject(path);
             }
+            catch (Exception ex) { Report(ex.Message, true); }
         }
 
         internal void AddProject(string path)
         {
-            if (server != null) throw new InvalidOperationException("请先停止共享。");
             var grant = new ProjectFiles(path, true);
+            var grants = new List<ProjectFiles>(sharing.Projects);
             ProjectFiles.CheckGrant(grants, grant);
             grants.Add(grant);
-            Projects.SelectedIndex = Projects.Items.Add(new Row(grant.Name, grant.Root, true));
-            Report("已添加只读项目。需要协作编辑时，选中项目后点击「允许读写」。");
+            Apply(grants, grants.Count - 1, "已添加只读项目。如需读写，请在被控端本机点击「允许读写」。");
+        }
+
+        private void Apply(List<ProjectFiles> grants, int index, string message)
+        {
+            sharing.SetProjects(grants);
+            ShowGrants(index);
+            Report(message + (sharing.Server == null ? "" : "原项目码和项目连接已失效。"));
+        }
+
+        private void ShowGrants(int index)
+        {
+            Projects.Items.Clear();
+            foreach (var grant in sharing.Projects)
+                Projects.Items.Add(new Row(grant.Name, grant.Root, grant.ReadOnly));
+            if (Projects.Items.Count > 0) Projects.SelectedIndex = index;
             UpdateButtons();
         }
 
         private void UpdateButtons()
         {
-            bool idle = server == null;
+            var grants = sharing.Projects;
+            bool idle = sharing.Server == null;
             int index = Projects.SelectedIndex;
-            add.Enabled = idle && grants.Count < 32;
-            remove.Enabled = change.Enabled = idle && index >= 0 && index < grants.Count;
+            add.Enabled = grants.Count < 32;
+            remove.Enabled = change.Enabled = index >= 0 && index < grants.Count;
             change.Text = index >= 0 && index < grants.Count && !grants[index].ReadOnly ? "设为只读" : "允许读写";
-            share.Enabled = grants.Count > 0;
+            share.Enabled = !idle || grants.Count > 0;
             copy.Enabled = !idle;
-            share.Text = idle ? "开始项目共享" : "停止项目共享";
+            share.Text = sharing.WithDesktop ? "断开项目连接并重置项目码" : idle ? "开始项目共享" : "停止项目共享";
             share.Primary = idle;
             share.Danger = !idle;
-            share.Symbol = idle ? Glyph.Share : Glyph.Stop;
+            share.Symbol = sharing.WithDesktop ? Glyph.Refresh : idle ? Glyph.Share : Glyph.Stop;
             ShowProjects();
         }
 
         private void RefreshPeers()
         {
+            var server = sharing.Server;
             if (server == null) return;
-            if (server.Stopped || !HostDesktop.Available()) { StopSharing("共享已结束，请检查本机桌面和网络。"); return; }
             string[] peers = server.Connections;
             string text = peers.Length == 0 ? "等待连接　·　可同时接入 8 台控制端" :
                 "已连接 " + peers.Length + " 台　·　" + String.Join("　/　", peers);
@@ -138,17 +190,27 @@ namespace LanDesktop.Direct
             details.SetToolTip(connections, String.Join("\r\n", peers));
         }
 
-        public void StopSharing(string reason, bool failed = false)
+        private void RefreshState()
         {
-            RefreshTimer.Stop();
-            if (server != null) server.Dispose();
-            server = null;
-            code.Clear();
-            Brand.State("未共享", Thixis.Muted);
-            connections.Text = "持码者可从列表中选择项目。读写权限允许直接修改和新建文本文件，无需逐次确认。";
-            details.SetToolTip(connections, "");
+            var server = sharing.Server;
+            keep.Visible = sharing.WithDesktop;
+            keep.Checked = sharing.KeepAfterDesktop;
+            ((TableLayoutPanel)share.Parent).SetColumnSpan(share, sharing.WithDesktop ? 1 : 2);
+            RefreshTimer.Enabled = server != null;
+            code.Text = server == null ? "" : server.Code;
             UpdateButtons();
-            Report(reason, failed);
+            if (server == null)
+            {
+                Brand.State("未共享", Thixis.Muted);
+                connections.Text = "持码者可从列表中选择项目。读写权限允许直接保存文件和交接记录。";
+                details.SetToolTip(connections, "");
+                Report("可单独开启项目共享，也可从主窗口同时开启桌面和 Agent。");
+                return;
+            }
+            Brand.State("共享中", Thixis.Ready);
+            RefreshPeers();
+            Report(sharing.WithDesktop ? "桌面和 Agent 正在共享。关闭此窗口不会中断连接。" :
+                "仅共享项目。将地址和项目码交给协作者，关闭此窗口会停止项目共享。");
         }
     }
 }

@@ -54,7 +54,7 @@ namespace LanDesktop.Controller
                 else if (published && client.Selected != null && Projects.Enabled) ShowSelection();
             };
             FormClosed += delegate { if (client != null) client.Dispose(); client = null; };
-            Disconnect("在被控端打开「Agent 项目」并开始项目共享。");
+            Disconnect("桌面共享会同时开启 Agent。也可以在被控端的「Agent 项目」中单独开启。");
         }
 
         private void UpdateButtons()
@@ -109,6 +109,12 @@ namespace LanDesktop.Controller
             ProjectOption[] list = null;
             RunNetwork(current, delegate { list = current.Connect(secret); }, delegate
             {
+                if (list.Length == 0)
+                {
+                    code.Clear();
+                    Disconnect("Agent 共享已开启，暂未授权文件夹。请在被控端添加项目后使用新项目码。");
+                    return;
+                }
                 options = list;
                 code.Clear();
                 foreach (var item in list)

@@ -48,6 +48,8 @@ namespace LanDesktop.Direct
             address.AccessibleName = "本机目录，输入路径后按回车";
             address.IntegralHeight = false;
             address.DropDownHeight = 230;
+            if (Thixis.Dark)
+                address.HandleCreated += delegate { Thixis.SetWindowTheme(address.Handle, "DarkMode_CFD", null); };
             address.Margin = new Padding(4, 4, 0, 4);
             AddLocation(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments));
             AddLocation(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory));
@@ -233,7 +235,7 @@ namespace LanDesktop.Direct
         private readonly Button decline = MakeButton("拒收"), cancel = MakeButton("取消任务"), clear = MakeButton("清除已结束任务");
         private readonly TextBox saveName = new TextBox { Dock = DockStyle.Fill, MaxLength = 255, AccessibleName = "保存文件名" };
         private readonly Label notice = new Label { Dock = DockStyle.Fill, AutoEllipsis = true, UseMnemonic = false,
-            TextAlign = ContentAlignment.MiddleLeft, ForeColor = Color.FromArgb(151, 67, 28) };
+            TextAlign = ContentAlignment.MiddleLeft, ForeColor = Thixis.Dark ? Color.FromArgb(255, 194, 134) : Color.FromArgb(151, 67, 28) };
         private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 200 };
         private FileOffer shownOffer;
         private Guid lastFinishedReceive;
@@ -332,12 +334,35 @@ namespace LanDesktop.Direct
                 Anchor = AnchorStyles.Left, Padding = new Padding(5, 1, 5, 1), Margin = new Padding(2) };
         }
 
+        [DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(IntPtr window, int msg, IntPtr wParam, IntPtr lParam);
+
         internal static ListView MakeList(string name, params string[] columns)
         {
             var list = new ListView { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true,
                 MultiSelect = false, HideSelection = false, ShowItemToolTips = true, AccessibleName = name,
-                HeaderStyle = ColumnHeaderStyle.Nonclickable, BorderStyle = BorderStyle.None, ForeColor = Ink, BackColor = Color.White, Margin = Padding.Empty };
+                HeaderStyle = ColumnHeaderStyle.Nonclickable, BorderStyle = BorderStyle.None, Margin = Padding.Empty };
             foreach (string column in columns) list.Columns.Add(column);
+            if (Thixis.Dark)
+            {
+                // Keep native list selection, file icons and virtual rows. The
+                // header's own window also paints the space past the last column.
+                list.HandleCreated += delegate {
+                    IntPtr header = SendMessage(list.Handle, 0x101F, IntPtr.Zero, IntPtr.Zero); // LVM_GETHEADER
+                    if (header != IntPtr.Zero) Thixis.SetWindowTheme(header, "DarkMode_ItemsView", null);
+                };
+                list.OwnerDraw = true;
+                list.DrawItem += delegate(object sender, DrawListViewItemEventArgs e) { e.DrawDefault = true; };
+                list.DrawSubItem += delegate(object sender, DrawListViewSubItemEventArgs e) { e.DrawDefault = true; };
+                list.DrawColumnHeader += delegate(object sender, DrawListViewColumnHeaderEventArgs e) {
+                    using (var fill = new SolidBrush(Color.FromArgb(40, 60, 64)))
+                        e.Graphics.FillRectangle(fill, e.Bounds);
+                    using (var line = new Pen(Thixis.Line))
+                        e.Graphics.DrawLine(line, e.Bounds.Right - 1, e.Bounds.Top, e.Bounds.Right - 1, e.Bounds.Bottom);
+                    TextRenderer.DrawText(e.Graphics, e.Header.Text, list.Font, Rectangle.Inflate(e.Bounds, -4, 0), Ink,
+                        TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
+                };
+            }
             return list;
         }
 

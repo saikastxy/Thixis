@@ -104,7 +104,6 @@ internal static class HostLauncher
             window.StartPosition = FormStartPosition.CenterScreen;
             window.ClientSize = new Size(650, 410);
             window.MinimumSize = new Size(530, 380);
-            window.BackColor = Color.White;
             TableLayoutPanel panel = new TableLayoutPanel();
             panel.Dock = DockStyle.Fill;
             panel.Padding = new Padding(30, 26, 30, 24);

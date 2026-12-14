@@ -56,7 +56,7 @@ namespace LanDesktop.Controller
                 throw new ArgumentException("请填写同一直连私有网段内的被控端 IPv4 地址。");
             tcp.NoDelay = true;
             tcp.ReceiveTimeout = tcp.SendTimeout = 7000;
-            IAsyncResult connecting = tcp.BeginConnect(new IPAddress(Ipv4.Bytes(target)), DesktopProtocol.Port, null, null);
+            IAsyncResult connecting = tcp.BeginConnect(new IPAddress(Ipv4.Bytes(target)), ProjectProtocol.Port, null, null);
             using (WaitHandle ready = connecting.AsyncWaitHandle)
                 if (!ready.WaitOne(7000)) throw new IOException("连接超时，请检查被控端是否已开启项目共享。");
             tcp.EndConnect(connecting);
@@ -68,8 +68,7 @@ namespace LanDesktop.Controller
             }
             var reply = Exchange("project_list", new Dictionary<string, object>());
             object values;
-            if (!reply.TryGetValue("projects", out values) || !(values is IList) ||
-                ((IList)values).Count < 1 || ((IList)values).Count > 32)
+            if (!reply.TryGetValue("projects", out values) || !(values is IList) || ((IList)values).Count > 32)
                 throw new InvalidDataException("未收到有效的共享项目列表。");
             var projects = new List<ProjectOption>();
             foreach (object item in (IList)values) projects.Add(new ProjectOption(item as Dictionary<string, object>));
