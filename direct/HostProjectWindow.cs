@@ -10,6 +10,7 @@ namespace LanDesktop.Direct
         private readonly ProjectSharing sharing;
         private readonly Action<bool> setLocalDialogOpen;
         private readonly Func<IntPtr, bool> acceptsInput;
+        private readonly Func<IntPtr, bool> acceptsManagementInput;
         private readonly Button add = new AcrylicButton("添加文件夹", Glyph.Folder);
         private readonly Button change = new AcrylicButton("允许读写", Glyph.Shield);
         private readonly Button remove = new AcrylicButton("移除项目", Glyph.None);
@@ -21,12 +22,13 @@ namespace LanDesktop.Direct
         private readonly ToolTip details = new ToolTip();
 
         public HostProjectWindow(LanSubnet local, ProjectSharing sharing, Action<bool> setLocalDialogOpen,
-            Func<IntPtr, bool> acceptsInput)
+            Func<IntPtr, bool> acceptsInput, Func<IntPtr, bool> acceptsManagementInput)
             : base("共享 Agent 项目", 1, "添加允许访问的项目文件夹，默认只读。", 36, 0, 49, 36, 44, 56, 50)
         {
             this.sharing = sharing;
             this.setLocalDialogOpen = setLocalDialogOpen;
             this.acceptsInput = acceptsInput;
+            this.acceptsManagementInput = acceptsManagementInput;
             Card.Controls.Add(Caption("共享项目　·　" + Ipv4.Format(local.Address), true), 0, 0);
             Card.Controls.Add(Actions(add, change, remove), 0, 2);
             Card.Controls.Add(Caption("项目码　·　更改清单或权限会断开项目连接并生成新码", true), 0, 3);
@@ -48,43 +50,30 @@ namespace LanDesktop.Direct
             keep.CheckedChanged += delegate
             {
                 if (keep.Checked == sharing.KeepAfterDesktop) return;
-                if (LocalAction()) sharing.SetKeepAfterDesktop(keep.Checked);
+                if (ManagementAction()) sharing.SetKeepAfterDesktop(keep.Checked);
                 else keep.Checked = sharing.KeepAfterDesktop;
             };
             add.Click += delegate { AddFolder(HostInput.RemoteMessageTag(), SelectFolder); };
             remove.Click += delegate
             {
                 int index = Projects.SelectedIndex;
-                if (index < 0 || !LocalAction()) return;
+                if (index < 0 || !ManagementAction()) return;
                 var grants = new List<ProjectFiles>(sharing.Projects);
                 grants.RemoveAt(index);
                 try { Apply(grants, Math.Min(index, grants.Count - 1), "已移除项目。"); }
                 catch (Exception ex) { Report(ex.Message, true); }
             };
-            change.Click += delegate
-            {
-                int index = Projects.SelectedIndex;
-                if (index < 0 || !LocalAction()) return;
-                var grants = new List<ProjectFiles>(sharing.Projects);
-                var old = grants[index];
-                try
-                {
-                    var grant = new ProjectFiles(old.Root, !old.ReadOnly);
-                    grants[index] = grant;
-                    Apply(grants, index, grant.ReadOnly ? "已设为只读。" : "已允许直接保存文件和交接记录。");
-                }
-                catch (Exception ex) { Report(ex.Message, true); }
-            };
+            change.Click += delegate { TogglePermission(HostInput.RemoteMessageTag()); };
             Projects.SelectedIndexChanged += delegate { UpdateButtons(); };
             copy.Click += delegate
             {
-                if (sharing.Server == null || !LocalAction()) return;
+                if (sharing.Server == null || !ManagementAction()) return;
                 try { Clipboard.SetText(sharing.Server.Code); Report("项目码已复制，请仅交给受信任的协作者。"); }
                 catch (Exception) { Report("复制失败，请手动复制项目码。", true); }
             };
             share.Click += delegate
             {
-                if (!LocalAction()) return;
+                if (!ManagementAction()) return;
                 try
                 {
                     if (sharing.WithDesktop)
@@ -104,11 +93,31 @@ namespace LanDesktop.Direct
             RefreshState();
         }
 
-        private bool LocalAction()
+        private bool ManagementAction()
         {
-            if (HostInput.RemoteMessageTag() == IntPtr.Zero) return true;
-            Report("此操作请在被控端本机完成。", true);
+            return ManagementAction(HostInput.RemoteMessageTag());
+        }
+
+        private bool ManagementAction(IntPtr tag)
+        {
+            if (acceptsManagementInput(tag)) return true;
+            Report("请使用当前有效的桌面控制码连接后管理项目。", true);
             return false;
+        }
+
+        internal void TogglePermission(IntPtr tag)
+        {
+            int index = Projects.SelectedIndex;
+            if (index < 0 || !ManagementAction(tag)) return;
+            var grants = new List<ProjectFiles>(sharing.Projects);
+            var old = grants[index];
+            try
+            {
+                var grant = new ProjectFiles(old.Root, !old.ReadOnly);
+                grants[index] = grant;
+                Apply(grants, index, grant.ReadOnly ? "已设为只读。" : "已允许直接保存文件和交接记录。");
+            }
+            catch (Exception ex) { Report(ex.Message, true); }
         }
 
         private string SelectFolder()
@@ -123,7 +132,7 @@ namespace LanDesktop.Direct
             if (!acceptsInput(tag)) { Report(retry, true); return; }
             try
             {
-                // Keep a locally opened picker private. A viewer needs input throughout its own picker.
+                // Pause temporary guests while the local user chooses a directory.
                 bool local = tag == IntPtr.Zero;
                 string path;
                 if (local) setLocalDialogOpen(true);
@@ -138,11 +147,9 @@ namespace LanDesktop.Direct
 
         internal void AddProject(string path)
         {
-            var grant = new ProjectFiles(path, true);
-            var grants = new List<ProjectFiles>(sharing.Projects);
-            ProjectFiles.CheckGrant(grants, grant);
-            grants.Add(grant);
-            Apply(grants, grants.Count - 1, "已添加只读项目。如需读写，请在被控端本机点击「允许读写」。");
+            sharing.AddFolder(path);
+            Report("已添加只读项目。选中项目后可点击「允许读写」。" +
+                (sharing.Server == null ? "" : "原项目码和项目连接已失效。"));
         }
 
         private void Apply(List<ProjectFiles> grants, int index, string message)
@@ -193,6 +200,7 @@ namespace LanDesktop.Direct
         private void RefreshState()
         {
             var server = sharing.Server;
+            if (Projects.Items.Count != sharing.Projects.Count) ShowGrants(sharing.Projects.Count - 1);
             keep.Visible = sharing.WithDesktop;
             keep.Checked = sharing.KeepAfterDesktop;
             ((TableLayoutPanel)share.Parent).SetColumnSpan(share, sharing.WithDesktop ? 1 : 2);

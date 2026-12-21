@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Security;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 
@@ -14,6 +15,8 @@ namespace LanDesktop.Direct
         internal readonly Guid WireId;
         public readonly string Name;
         public readonly long Length;
+        internal bool Verify;
+        internal string Digest;
 
         public FileOffer(string name, long length, Guid? wireId = null)
         {
@@ -27,16 +30,18 @@ namespace LanDesktop.Direct
     {
         public readonly FileOffer File;
         public readonly bool Outgoing, Finished, CanCancel;
+        public readonly bool Saved;
         public readonly string Status, LocalPath;
 
         public FileTransferEntry(FileOffer file, bool outgoing, string status, string path,
-            bool finished, bool canCancel)
+            bool finished, bool canCancel, bool saved = false)
         {
             File = file;
             Outgoing = outgoing;
             Status = status;
             LocalPath = path;
             Finished = finished;
+            Saved = saved;
             CanCancel = canCancel;
         }
     }
@@ -48,7 +53,9 @@ namespace LanDesktop.Direct
         private enum Kind : byte
         {
             Offer = 0x80, Accept, Decline, Data, End, Saved, SenderCancelled, ReceiverCancelled,
-            AgentUpload, AgentDownload, AgentReady, AgentError, AgentConfirm
+            AgentUpload, AgentDownload, AgentReady, AgentError, AgentConfirm,
+            UploadV2, DownloadVerified, EndVerified, SavedVerified, HashMismatch,
+            ConfirmOnViewer, ViewerReplace, ViewerKeep
         }
 
         private sealed class Record
@@ -58,9 +65,10 @@ namespace LanDesktop.Direct
             public readonly int Count;
             public readonly string Path, Summary;
             public readonly AgentFailure Failure;
+            public readonly OverwriteRequest Prompt;
 
             public Record(Kind type, FileOffer file, int count = 0, string path = null,
-                AgentFailure failure = AgentFailure.None, string summary = null)
+                AgentFailure failure = AgentFailure.None, string summary = null, OverwriteRequest prompt = null)
             {
                 Type = type;
                 File = file;
@@ -68,6 +76,7 @@ namespace LanDesktop.Direct
                 Path = path;
                 Summary = summary;
                 Failure = failure;
+                Prompt = prompt;
             }
         }
 
@@ -86,6 +95,8 @@ namespace LanDesktop.Direct
 
         private FileOffer outgoing, incoming;
         private FileStream source, destination;
+        private volatile FileStream checking;
+        private SHA256 senderHash;
         private bool accepted, awaitingReceipt;
         private long sent, received;
         private string sourcePath, tempPath, savePath;
@@ -93,12 +104,15 @@ namespace LanDesktop.Direct
         private readonly List<FileTransferEntry> history = new List<FileTransferEntry>();
 
         public FileTransfer(Stream stream, object writeGate, Action<Exception> onTransportError,
-            bool agentClient = false, string agentRoot = null, Action<Stream> beforePacket = null)
+            bool agentClient = false, string agentRoot = null, Action<Stream> beforePacket = null,
+            bool agentV2 = false, bool trustedController = false)
         {
             if (stream == null || writeGate == null || onTransportError == null)
                 throw new ArgumentNullException();
             if (agentClient && agentRoot != null) throw new ArgumentException("文件传输角色冲突。");
             AgentClient = agentClient;
+            AgentV2 = agentV2;
+            this.trustedController = trustedController;
             this.agentRoot = agentRoot;
             transport = stream;
             this.writeGate = writeGate;
@@ -109,7 +123,7 @@ namespace LanDesktop.Direct
 
         public static bool IsPacket(int tag)
         {
-            return tag >= (int)Kind.Offer && tag <= (int)Kind.AgentConfirm;
+            return tag >= (int)Kind.Offer && tag <= (int)Kind.ViewerKeep;
         }
 
         public bool CanSend { get { lock (gate) return !disposed && outgoing == null; } }
@@ -148,6 +162,7 @@ namespace LanDesktop.Direct
 
         private string IncomingState()
         {
+            if (checking != null) return "正在校验 SHA-256";
             if (destination == null && overwrite != null) return "等待确认覆盖";
             return destination == null ? "待接收" : Progress("正在接收", incoming, received);
         }
@@ -166,9 +181,9 @@ namespace LanDesktop.Direct
 
         public void ClearHistory() { lock (gate) history.Clear(); }
 
-        private void Remember(FileOffer file, bool sending, string status, string path)
+        private void Remember(FileOffer file, bool sending, string status, string path, bool saved)
         {
-            history.Insert(0, new FileTransferEntry(file, sending, status, path, true, false));
+            history.Insert(0, new FileTransferEntry(file, sending, status, path, true, false, saved));
             if (history.Count > 100) history.RemoveAt(history.Count - 1);
         }
 
@@ -203,7 +218,7 @@ namespace LanDesktop.Direct
         }
 
         private void BeginSend(string localFile, Kind kind, Guid? wireId = null, string remotePath = null,
-            string summary = null)
+            string summary = null, bool verify = false, string expected = null)
         {
             if (disposed) throw new InvalidOperationException("文件传输会话已结束。");
             if (outgoing != null) throw new InvalidOperationException("已有文件正在发送。");
@@ -213,7 +228,8 @@ namespace LanDesktop.Direct
             try
             {
                 if (kind != Kind.Offer) AgentFileVersion.Read(opened);
-                outgoing = new FileOffer(name, opened.Length, wireId);
+                if (verify && expected == null) senderHash = SHA256.Create();
+                outgoing = new FileOffer(name, opened.Length, wireId) { Verify = verify, Digest = expected };
             }
             catch { opened.Dispose(); throw; }
             source = opened;
@@ -240,7 +256,7 @@ namespace LanDesktop.Direct
                 throw new IOException("目标已存在，请选择其他文件名。");
             string temp = Path.Combine(Path.GetDirectoryName(target), ".landesktop-" +
                 Guid.NewGuid().ToString("N") + ".part");
-            destination = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            destination = new FileStream(temp, FileMode.CreateNew, offer.Verify ? FileAccess.ReadWrite : FileAccess.Write, FileShare.None);
             if (agent)
             {
                 try { AgentFileVersion.Read(destination); }
@@ -290,9 +306,9 @@ namespace LanDesktop.Direct
         }
 
         private void Enqueue(Kind kind, FileOffer file, string path = null, AgentFailure failure = AgentFailure.None,
-            string summary = null)
+            string summary = null, OverwriteRequest prompt = null)
         {
-            control.Enqueue(new Record(kind, file, path: path, failure: failure, summary: summary));
+            control.Enqueue(new Record(kind, file, path: path, failure: failure, summary: summary, prompt: prompt));
             Monitor.PulseAll(gate);
         }
 
@@ -303,8 +319,10 @@ namespace LanDesktop.Direct
 
         private void ClearOutgoing(string status, bool saved = false)
         {
+            remoteOverwrite = null;
+            if (senderHash != null) { senderHash.Dispose(); senderHash = null; }
             if (upload != null && upload.File == outgoing) FinishAgent(ref upload, saved ? null : status);
-            Remember(outgoing, true, status, sourcePath);
+            Remember(outgoing, true, status, sourcePath, saved);
             lastSend = status + " " + outgoing.Name;
             if (source != null) source.Dispose();
             source = null;
@@ -317,8 +335,15 @@ namespace LanDesktop.Direct
         {
             ClearOverwrite();
             if (download != null && download.File == incoming) FinishAgent(ref download, saved ? null : status);
-            Remember(incoming, false, status, savePath);
+            Remember(incoming, false, status, savePath, saved);
             lastReceive = status + " " + (savePath ?? incoming.Name);
+            if (checking != null)
+            {
+                // A cancelled verifier owns its handle and unique .part file.
+                // Never dispose the stream from underneath a concurrent read.
+                checking = destination = null;
+                tempPath = null;
+            }
             try { if (destination != null) destination.Dispose(); }
             catch (Exception ex) { if (!FileError(ex)) throw; }
             destination = null;
@@ -346,10 +371,16 @@ namespace LanDesktop.Direct
                         awaitingReceipt = true;
                         source.Dispose();
                         source = null;
-                        return new Record(Kind.End, outgoing);
+                        if (senderHash != null)
+                        {
+                            senderHash.TransformFinalBlock(new byte[0], 0, 0);
+                            outgoing.Digest = Hex(senderHash.Hash);
+                        }
+                        return new Record(outgoing.Verify ? Kind.EndVerified : Kind.End, outgoing);
                     }
                     int count = source.Read(sendBuffer, DataHeader, (int)Math.Min(ChunkSize, outgoing.Length - sent));
                     if (count == 0) throw new EndOfStreamException("源文件长度已改变。");
+                    if (senderHash != null) senderHash.TransformBlock(sendBuffer, DataHeader, count, null, 0);
                     sent += count;
                     return new Record(Kind.Data, outgoing, count);
                 }
@@ -386,6 +417,9 @@ namespace LanDesktop.Direct
                             writer.Write(name);
                         }
                         else if (record.Type == Kind.Data) writer.Write(record.Count);
+                        else if (record.Type == Kind.EndVerified || record.Type == Kind.SavedVerified)
+                            writer.Write(Utf8.GetBytes(record.File.Digest));
+                        else if (record.Type >= Kind.ConfirmOnViewer) WritePrompt(writer, record);
                         else if (record.Type >= Kind.AgentUpload) WriteAgentRecord(writer, record);
                         // File bytes were read directly into the space after the header.
                         int length = (int)packet.Position + record.Count;
@@ -428,12 +462,19 @@ namespace LanDesktop.Direct
             {
                 Guid id = new Guid(Exact(reader, 16));
                 if (id == Guid.Empty) throw new InvalidDataException("无效的文件传输编号。");
-                if (kind >= Kind.AgentUpload)
+                if (kind >= Kind.ConfirmOnViewer)
+                {
+                    ReadPrompt(reader, kind, id);
+                    return;
+                }
+                if (kind >= Kind.AgentUpload && kind < Kind.EndVerified)
                 {
                     ReadAgentRecord(reader, kind, id);
                     return;
                 }
                 FileOffer offer = null;
+                string digest = kind == Kind.EndVerified || kind == Kind.SavedVerified ?
+                    CheckDigest(Utf8.GetString(Exact(reader, 64))) : null;
                 int count = 0;
                 if (kind == Kind.Offer)
                 {
@@ -461,12 +502,12 @@ namespace LanDesktop.Direct
                 {
                     if (disposed) return;
                     if (control.Count >= 64) throw new InvalidDataException("文件传输消息过于频繁。");
-                    Handle(kind, id, offer, count);
+                    Handle(kind, id, offer, count, digest);
                 }
             }
         }
 
-        private void Handle(Kind kind, Guid id, FileOffer offer, int count)
+        private void Handle(Kind kind, Guid id, FileOffer offer, int count, string digest)
         {
             if (kind == Kind.Offer)
             {
@@ -475,7 +516,8 @@ namespace LanDesktop.Direct
                 return;
             }
             // Each response belongs only to its original direction, even if both UUIDs match.
-            if (kind == Kind.Accept || kind == Kind.Decline || kind == Kind.Saved || kind == Kind.ReceiverCancelled)
+            if (kind == Kind.Accept || kind == Kind.Decline || kind == Kind.Saved || kind == Kind.ReceiverCancelled ||
+                kind == Kind.SavedVerified || kind == Kind.HashMismatch)
             {
                 if (outgoing == null || outgoing.WireId != id) return; // Response to a cancelled offer.
                 switch (kind)
@@ -487,9 +529,13 @@ namespace LanDesktop.Direct
                         Monitor.PulseAll(gate);
                         break;
                     case Kind.Saved:
+                    case Kind.SavedVerified:
                         if (!awaitingReceipt) throw new InvalidDataException("文件保存确认过早。");
+                        if (outgoing.Verify != (digest != null) || digest != outgoing.Digest)
+                        { ClearOutgoing("接收端 SHA-256 回执与发送端不符，无法确认保存结果。"); break; }
                         ClearOutgoing("对方已保存", true);
                         break;
+                    case Kind.HashMismatch: ClearOutgoing(HashError); break;
                     case Kind.Decline: ClearOutgoing("对方已拒收"); break;
                     case Kind.ReceiverCancelled: ClearOutgoing("对方已取消接收或未能保存"); break;
                 }
@@ -502,6 +548,7 @@ namespace LanDesktop.Direct
                 return;
             }
             if (destination == null) throw new InvalidDataException("未经接收确认的文件数据。");
+            if (checking != null) throw new InvalidDataException("文件已经结束传输。");
             try
             {
                 if (kind == Kind.Data)
@@ -511,21 +558,21 @@ namespace LanDesktop.Direct
                     destination.Write(receiveBuffer, 0, count);
                     received += count;
                 }
-                else if (kind == Kind.End)
+                else if (kind == Kind.End || kind == Kind.EndVerified)
                 {
                     if (received != incoming.Length) throw new IOException("文件数据不完整。");
-                    destination.Dispose();
-                    destination = null;
-                    // Never turn a racing file creation into permission to overwrite.
-                    if (overwrite == null) File.Move(tempPath, savePath);
-                    else
+                    if (incoming.Verify != (digest != null)) throw new IOException("文件校验模式不符。");
+                    if (incoming.Verify)
                     {
-                        overwrite.CheckUnchanged();
-                        File.Replace(tempPath, savePath, null);
+                        FileStream pending = checking = destination;
+                        string path = tempPath;
+                        if (!ThreadPool.QueueUserWorkItem(delegate { VerifyFile(pending, path, digest); }))
+                        {
+                            checking = null;
+                            throw new IOException("无法启动文件校验。");
+                        }
                     }
-                    tempPath = null;
-                    Enqueue(Kind.Saved, incoming);
-                    ClearIncoming("已保存", true);
+                    else SaveIncoming();
                 }
             }
             catch (Exception ex)
@@ -534,6 +581,73 @@ namespace LanDesktop.Direct
                 Enqueue(Kind.ReceiverCancelled, incoming);
                 ClearIncoming("接收文件失败。" + ex.Message);
             }
+        }
+
+        // Read the staged file outside the session lock and network reader so
+        // keyboard input and opposite-direction traffic continue during hashing.
+        private void VerifyFile(FileStream file, string path, string digest)
+        {
+            string actual = null, error = null;
+            try
+            {
+                file.Flush();
+                file.Position = 0;
+                using (var sha = SHA256.Create())
+                {
+                    var buffer = new byte[128 * 1024];
+                    int count;
+                    while (checking == file && (count = file.Read(buffer, 0, buffer.Length)) != 0)
+                        sha.TransformBlock(buffer, 0, count, null, 0);
+                    sha.TransformFinalBlock(new byte[0], 0, 0);
+                    actual = Hex(sha.Hash);
+                }
+            }
+            catch (Exception ex) { error = ex.Message; }
+            lock (gate)
+            {
+                if (checking == file)
+                {
+                    checking = null;
+                    try
+                    {
+                        if (error != null) throw new IOException(error);
+                        if (digest != actual || (incoming.Digest != null && incoming.Digest != actual))
+                        {
+                            Enqueue(Kind.HashMismatch, incoming);
+                            ClearIncoming(HashError);
+                            return;
+                        }
+                        incoming.Digest = actual;
+                        SaveIncoming();
+                    }
+                    catch (Exception ex)
+                    {
+                        Enqueue(Kind.ReceiverCancelled, incoming);
+                        ClearIncoming("文件校验或保存失败。" + ex.Message);
+                    }
+                    return;
+                }
+            }
+            try { file.Dispose(); }
+            catch (IOException) { }
+            try { File.Delete(path); }
+            catch (Exception ex) { if (!FileError(ex)) throw; }
+        }
+
+        private void SaveIncoming()
+        {
+            destination.Dispose();
+            destination = null;
+            // Never turn a racing file creation into permission to overwrite.
+            if (overwrite == null) File.Move(tempPath, savePath);
+            else
+            {
+                overwrite.CheckUnchanged();
+                File.Replace(tempPath, savePath, null);
+            }
+            tempPath = null;
+            Enqueue(incoming.Verify ? Kind.SavedVerified : Kind.Saved, incoming);
+            ClearIncoming("已保存", true);
         }
 
         public void Dispose()

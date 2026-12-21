@@ -84,36 +84,55 @@ func runClient(address string, gui bool) error {
 	if err != nil {
 		return err
 	}
+	fmt.Printf("正在连接 %s…\n", ip)
+	if config != nil {
+		fmt.Println("正在使用旧版邀请，请在被控端确认终端请求。")
+	}
+	return withTerminal(ip, config, secret, func(tcp net.Conn, client *ssh.Client) error {
+		return interactiveShell(tcp, client, fd)
+	})
+}
+
+func withTerminal(ip net.IP, config *ssh.ClientConfig, secret []byte, use func(net.Conn, *ssh.Client) error) error {
 	nic, err := peerAdapter(nil, ip)
 	if err != nil {
 		return err
 	}
 
 	target := net.JoinHostPort(ip.String(), strconv.Itoa(terminalPort))
-	fmt.Printf("正在连接 %s…\n", ip)
 	dialer := net.Dialer{Timeout: 8 * time.Second, LocalAddr: &net.TCPAddr{IP: nic.network.IP}}
 	tcp, err := dialer.Dial("tcp4", target)
 	if err != nil {
 		return fmt.Errorf("连接失败，请确认被控端已开启终端，且防火墙允许局域网访问：%w", err)
 	}
 	defer tcp.Close()
-	tcp.SetDeadline(time.Now().Add(12 * time.Second))
+	timeout := 12 * time.Second
+	direct := config != nil && config.ClientVersion == directVersion
+	if direct {
+		timeout = 75 * time.Second
+	}
+	tcp.SetDeadline(time.Now().Add(timeout))
 	if config == nil {
 		config, err = pairedClientConfig(tcp, secret)
 		if err != nil {
-			return fmt.Errorf("无法完成终端配对（请确认终端空闲且配对码一致）：%w", err)
+			return fmt.Errorf("无法完成终端配对，请确认两端版本和授权方式一致：%w", err)
 		}
-	} else {
-		fmt.Println("正在使用旧版邀请，请在被控端确认终端请求。")
 	}
 	clear(secret)
 	conn, channels, requests, err := ssh.NewClientConn(tcp, target, config)
 	if err != nil {
+		if direct {
+			return fmt.Errorf("连接未获允许，请检查被控端是否已开启新版独立终端或连接已满：%w", err)
+		}
 		return fmt.Errorf("终端身份验证失败：%w", err)
+	}
+	if direct && string(conn.ServerVersion()) != directVersion {
+		conn.Close()
+		return errors.New("对方未运行新版独立终端")
 	}
 	client := ssh.NewClient(conn, channels, requests)
 	defer client.Close()
-	return interactiveShell(tcp, client, fd)
+	return use(tcp, client)
 }
 
 func interactiveShell(tcp net.Conn, client *ssh.Client, fd int) error {
@@ -167,7 +186,7 @@ func interactiveShell(tcp net.Conn, client *ssh.Client, fd int) error {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		fmt.Println("Thixis · 终端与剪贴板\n1. 开放本机终端（设置配对码）\n2. 连接远程终端（输入配对码）\n3. 远程剪贴板：等待另一台电脑连接\n4. 远程剪贴板：连接另一台电脑\n输入编号，按 Enter：")
+		fmt.Println("Thixis · 终端与剪贴板\n1. 开放本机终端（按设备允许）\n2. 连接远程终端\n3. 远程剪贴板：等待另一台电脑连接\n4. 远程剪贴板：连接另一台电脑\n5. 使用旧版终端配对码连接\n输入编号，按 Enter：")
 		line, err := bufio.NewReader(os.Stdin).ReadString('\n')
 		if err != nil {
 			return err
@@ -181,7 +200,19 @@ func run(args []string) error {
 			args = []string{"clipboard-host"}
 		case "4":
 			args = []string{"clipboard-connect"}
+		case "5":
+			args = []string{"connect-code"}
 		}
+	}
+	if len(args) == 3 && args[0] == "clipboard-host-attached" {
+		return runAttachedClipboard(true, args[1], args[2])
+	}
+	if len(args) == 3 && args[0] == "host-attached" {
+		peer := net.ParseIP(args[2])
+		if peer.To4() == nil || !peer.IsPrivate() {
+			return errors.New("无效的桌面控制端地址。")
+		}
+		return runHost(args[1], true, peer)
 	}
 	if len(args) >= 1 && len(args) <= 2 {
 		address := ""
@@ -189,9 +220,17 @@ func run(args []string) error {
 			address = args[1]
 		}
 		switch args[0] {
-		case "host", "host-gui":
-			return runHost(address, args[0] == "host-gui")
-		case "connect", "connect-window", "connect-gui":
+		case "clipboard-connect-attached":
+			return runAttachedClipboard(false, address, "")
+		case "agent-gui":
+			return runAgentClient(address)
+		case "host", "host-direct":
+			return runDirectHost(address, args[0] == "host-direct")
+		case "connect", "connect-direct":
+			return runDirectClient(address, args[0] == "connect-direct")
+		case "host-code", "host-gui":
+			return runHost(address, args[0] == "host-gui", nil)
+		case "connect-code", "connect-window", "connect-gui":
 			return runClient(address, args[0] == "connect-gui")
 		case "clipboard-host", "clipboard-host-gui":
 			return runClipboard(true, address, args[0] == "clipboard-host-gui")
@@ -205,8 +244,12 @@ func run(args []string) error {
 func main() {
 	err := run(os.Args[1:])
 	if err != nil {
+		var exit *ssh.ExitError
+		if len(os.Args) >= 2 && os.Args[1] == "agent-gui" && errors.As(err, &exit) {
+			os.Exit(exit.ExitStatus())
+		}
 		fmt.Fprintln(os.Stderr, err)
-		if len(os.Args) >= 2 && (os.Args[1] == "connect-window" || os.Args[1] == "connect-gui") {
+		if len(os.Args) >= 2 && (os.Args[1] == "connect-window" || os.Args[1] == "connect-gui" || os.Args[1] == "connect-direct") {
 			showClientError(err.Error())
 		}
 		os.Exit(1)

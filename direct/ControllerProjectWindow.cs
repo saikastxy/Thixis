@@ -23,6 +23,7 @@ namespace LanDesktop.Controller
             : base("选择 Agent 项目", 3, "输入被控端地址和项目码，获取可用项目。", 36, 46, 42, 0, 61, 52)
         {
             address.Text = initial ?? "";
+            address.TextChanged += delegate { UpdateTitle(); };
             var labels = Thixis.Row(-192, 100);
             labels.Controls.Add(Caption("被控端 IPv4", true), 0, 0);
             labels.Controls.Add(Caption("项目码", true), 1, 0);
@@ -53,12 +54,30 @@ namespace LanDesktop.Controller
                 if (client.Closed) Disconnect("项目连接已结束，请重新获取项目。", true);
                 else if (published && client.Selected != null && Projects.Enabled) ShowSelection();
             };
-            FormClosed += delegate { if (client != null) client.Dispose(); client = null; };
             Disconnect("桌面共享会同时开启 Agent。也可以在被控端的「Agent 项目」中单独开启。");
+        }
+
+        private void UpdateTitle()
+        {
+            var selected = client == null ? null : client.Selected;
+            Text = "项目 · " + (address.Text.Trim().Length == 0 ? "新连接" : address.Text.Trim()) +
+                (selected == null ? "" : " · " + selected.Name);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                RefreshTimer.Dispose();
+                if (client != null) client.Dispose();
+                client = null;
+            }
+            base.Dispose(disposing);
         }
 
         private void UpdateButtons()
         {
+            UpdateTitle();
             bool idle = client == null;
             address.Enabled = code.Enabled = idle;
             connect.Text = idle ? "获取项目" : "断开";
@@ -104,7 +123,7 @@ namespace LanDesktop.Controller
         {
             var current = client = new ProjectClient(address.Text.Trim());
             string secret = code.Text;
-            Brand.State("正在验证", Thixis.Blue);
+            Brand.State("正在验证", Thixis.Accent);
             Report("正在核对项目码并读取列表…");
             ProjectOption[] list = null;
             RunNetwork(current, delegate { list = current.Connect(secret); }, delegate
@@ -112,7 +131,7 @@ namespace LanDesktop.Controller
                 if (list.Length == 0)
                 {
                     code.Clear();
-                    Disconnect("Agent 共享已开启，暂未授权文件夹。请在被控端添加项目后使用新项目码。");
+                    Disconnect("暂无项目。请在远程桌面打开 Host → Agent 项目，添加目录后用新项目码重连。");
                     return;
                 }
                 options = list;
@@ -121,9 +140,9 @@ namespace LanDesktop.Controller
                     Projects.Items.Add(new Row(item.Name, address.Text.Trim() + "　·　" +
                         (item.ReadOnly ? "可读取文件与交接记录" : "可直接保存文件与交接记录"), item.ReadOnly));
                 if (list.Length == 1) Projects.SelectedIndex = 0;
-                Brand.State("等待选择", Thixis.Blue);
+                Brand.State("等待选择", Thixis.Accent);
                 hint.Text = "你可以指定项目，也可以交给 Agent 选择。每条连接只能使用一个项目。";
-                Report("已获取 " + list.Length + " 个项目。当前尚未向 Agent 开放。");
+                Report(current.Summary);
                 UpdateButtons();
                 RefreshTimer.Start();
             });
@@ -145,9 +164,9 @@ namespace LanDesktop.Controller
                 if (current.Selected != null) ShowSelection();
                 else
                 {
-                    Brand.State("等待 Agent 选择", Thixis.Blue);
+                    Brand.State("等待 Agent 选择", Thixis.Accent);
                     hint.Text = "Agent 可通过 project_list 查看列表，再用 project_select 选择一个项目。";
-                    Report("MCP 已就绪。请告诉 Agent 要使用的项目名。");
+                    Report(current.Summary);
                 }
             });
         }
@@ -161,7 +180,7 @@ namespace LanDesktop.Controller
             UpdateButtons();
             Brand.State("MCP 已就绪", Thixis.Ready);
             hint.Text = "请让 Agent 用 project_sessions 查找此连接，再用 project_context 获取目录、说明文档和最新交接记录。";
-            Report("已连接「" + selected.Name + "」" + (selected.ReadOnly ? "（只读）" : "（读写）") + "。切换项目请先断开。");
+            Report(client.Summary);
         }
 
         private void Disconnect(string message, bool error = false)

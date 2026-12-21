@@ -43,6 +43,8 @@ namespace LanDesktop.Controller
         private DesktopPipeServer pipe;
         private volatile bool closed;
         private volatile ProjectOption selected;
+        private SessionInfo info;
+        public string Summary { get { lock (lifecycle) return info == null ? address : info.Summary; } }
         public bool Closed { get { return closed; } }
         public ProjectOption Selected { get { return selected; } }
 
@@ -75,6 +77,7 @@ namespace LanDesktop.Controller
             lock (lifecycle)
             {
                 if (closed) throw new IOException("项目连接已关闭。");
+                info = new SessionInfo(address, DesktopProtocol.SessionHost(tls.RemoteCertificate), "project");
                 heartbeat = new Timer(KeepAlive, null, 5000, 5000);
             }
             return projects.ToArray();
@@ -103,6 +106,7 @@ namespace LanDesktop.Controller
                 {
                     if (!result.TryGetValue("project", out value)) throw new InvalidDataException("选择项目失败。");
                     selected = new ProjectOption(value as Dictionary<string, object>);
+                    lock (lifecycle) info.UpdateProject(selected, pipe != null);
                 }
                 return result;
             }
@@ -125,19 +129,14 @@ namespace LanDesktop.Controller
                 if (pipe != null) return;
                 pipe = new DesktopPipeServer(Tool);
                 pipe.Start();
+                info.UpdateProject(selected, true);
             }
         }
 
         private object Tool(string name, Dictionary<string, object> args)
         {
             if (closed) throw new IOException("项目连接已关闭。");
-            if (name == "desktop_info")
-            {
-                var selection = selected;
-                return new { project_session = true, project = selection == null ? null : selection.Name,
-                    read_only = selection == null ? (bool?)null : selection.ReadOnly,
-                    content = new[] { new { type = "text", text = address } } };
-            }
+            if (name == "desktop_info") return info.Describe();
             if (!name.StartsWith("project_", StringComparison.Ordinal))
                 throw new InvalidOperationException("项目连接不允许桌面、键鼠、终端或普通文件传输操作。");
             var result = Exchange(name, args);
@@ -151,6 +150,7 @@ namespace LanDesktop.Controller
             {
                 if (closed) return;
                 closed = true;
+                if (info != null) info.Dispose();
                 if (heartbeat != null) heartbeat.Dispose();
                 if (pipe != null) pipe.Dispose();
                 tcp.Close();

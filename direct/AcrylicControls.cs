@@ -63,7 +63,7 @@ namespace LanDesktop.Direct
             float s = e.Graphics.DpiX / 96;
             e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
             Art.Tile(e.Graphics, new RectangleF(s, s, Width - 2 * s, Height - 2 * s),
-                12 * s, Thixis.Input, Thixis.Line, s);
+                5 * s, Thixis.Input, Thixis.Line, s);
         }
     }
 
@@ -115,49 +115,35 @@ namespace LanDesktop.Direct
             g.SmoothingMode = SmoothingMode.AntiAlias;
             float h = hover.Value;
             var box = new RectangleF(offset, offset, Width - offset * 2, Height - offset * 2);
-            Color ink = Danger ? Thixis.Alert : Thixis.Ink;
-            Color border = Art.Mix(Thixis.Line, Thixis.Lake, h);
-            Color top, bottom;
-            if (!Enabled)
+            Color fill, ink, border;
+            if (SystemInformation.HighContrast)
             {
-                ink = Thixis.Dark ? Color.FromArgb(138, 161, 162) : Color.FromArgb(104, 133, 131);
-                top = bottom = Thixis.Dark ? Color.FromArgb(36, 49, 52) : Color.FromArgb(235, 244, 243);
-                border = Thixis.Dark ? Color.FromArgb(52, 71, 74) : Color.FromArgb(211, 228, 227);
+                bool highlight = Enabled && Primary;
+                fill = highlight ? SystemColors.Highlight : SystemColors.Control;
+                ink = !Enabled ? SystemColors.GrayText : highlight ? SystemColors.HighlightText : SystemColors.ControlText;
+                border = highlight ? SystemColors.Highlight : ink;
             }
-            else if (Primary && Thixis.Dark)
+            else if (!Enabled)
             {
-                top = Art.Mix(Thixis.Blue, Color.FromArgb(138, 241, 226), h);
-                bottom = Art.Mix(Color.FromArgb(52, 189, 183), Thixis.Lake, h);
-                border = Thixis.Lake;
-                ink = Art.Ink;
+                ink = Art.Gray(Thixis.Dark ? 148 : 128);
+                fill = Art.Gray(Thixis.Dark ? 44 : 244);
+                border = Art.Gray(Thixis.Dark ? 61 : 226);
             }
             else if (Primary)
             {
-                top = Art.Mix(Color.FromArgb(0, 132, 122), Color.FromArgb(0, 136, 125), h);
-                bottom = Art.Mix(Color.FromArgb(0, 110, 116), Color.FromArgb(0, 117, 120), h);
-                border = Color.FromArgb(0, 133, 130);
-                ink = Color.White;
-            }
-            else if (Danger)
-            {
-                top = Thixis.Dark ? Color.FromArgb(67, 43, 49) : Color.White;
-                bottom = Thixis.Dark ? Color.FromArgb(55, 35, 42) : Color.FromArgb(255, 232, 236);
-                border = Art.Mix(Thixis.Dark ? Color.FromArgb(130, 73, 84) : Color.FromArgb(234, 167, 175), Thixis.Alert, h);
+                // Darken the light theme's teal slightly for white text.
+                fill = border = Thixis.Dark ? Art.Mix(Thixis.Teal, Color.White, .12f * h)
+                    : Art.Mix(Thixis.Teal, Color.Black, .04f + .1f * h);
+                ink = Thixis.Dark ? Art.Ink : Color.White;
             }
             else
             {
-                top = Thixis.Dark ? Color.FromArgb(42, 61, 65) : Color.White;
-                bottom = Thixis.Dark ? Art.Mix(Color.FromArgb(32, 49, 53), Thixis.Selection, h)
-                    : Art.Mix(Color.FromArgb(239, 249, 248), Color.FromArgb(204, 243, 235), h);
+                ink = Danger ? Thixis.Alert : Thixis.Ink;
+                fill = Art.Mix(Thixis.Card, Thixis.Selection, h);
+                border = Danger ? Art.Mix(Thixis.Focus, ink, h) : Art.Mix(Thixis.Line, Thixis.Focus, h);
             }
-            float radius = Math.Min(box.Height * .35f, 12 * s);
-            using (var path = Art.Round(box, radius))
-            using (var fill = new LinearGradientBrush(box, top, bottom, Primary ? 25f : 90f))
-            using (var rim = new Pen(border, s))
-            {
-                g.FillPath(fill, path);
-                g.DrawPath(rim, path);
-            }
+            float radius = 5 * s;
+            Art.Tile(g, box, radius, fill, border, s);
             if (Focused && ShowFocusCues)
                 Art.Tile(g, RectangleF.Inflate(box, -3 * s, -3 * s), radius - 2 * s, Color.Transparent, ink, s);
             DrawCaption(g, ClientRectangle, Text, Font, Symbol, ink);
@@ -206,11 +192,11 @@ namespace LanDesktop.Direct
             g.SmoothingMode = SmoothingMode.AntiAlias;
             float y = Height / 2f;
             float t = progress.Value;
-            Art.Tile(g, new RectangleF(s, y - 9 * s, 32 * s, 18 * s), 9 * s,
-                Art.Mix(Thixis.Dark ? Thixis.Line : Color.FromArgb(220, 234, 231), Thixis.Blue, t),
-                Art.Mix(Thixis.Dark ? Thixis.Muted : Color.FromArgb(136, 167, 165), Thixis.Blue, t), s);
+            Art.Tile(g, new RectangleF(s, y - 9 * s, 32 * s, 18 * s), 4 * s,
+                Art.Mix(Thixis.Dark ? Thixis.Line : Thixis.Selection, Thixis.Accent, t),
+                Art.Mix(Thixis.Dark ? Thixis.Muted : Art.Gray(155), Thixis.Accent, t), s);
             Color knob = Thixis.Dark ? Art.Mix(Thixis.Ink, Art.Ink, t) : Color.White;
-            Art.Tile(g, new RectangleF((3 + 14 * t) * s, y - 7 * s, 14 * s, 14 * s), 7 * s,
+            Art.Tile(g, new RectangleF((3 + 14 * t) * s, y - 7 * s, 14 * s, 14 * s), 2 * s,
                 knob, Color.FromArgb(52, Art.Ink), s);
             int label = (int)(41 * s);
             var box = new Rectangle(label, 0, Width - label, Height);
@@ -238,7 +224,8 @@ namespace LanDesktop.Direct
             }
             protected override void OnPaint(PaintEventArgs e)
             {
-                Color color = !Enabled ? Thixis.Muted : Checked ? Thixis.Blue : Thixis.Ink;
+                Color color = Enabled && Checked ? Thixis.Ink : Thixis.Muted;
+                if (SystemInformation.HighContrast && Enabled && Checked) color = SystemColors.HighlightText;
                 AcrylicButton.DrawCaption(e.Graphics, ClientRectangle, Text, Font, Symbol, color);
                 if (Focused && ShowFocusCues)
                     ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(ClientRectangle, -7, -5));
@@ -270,18 +257,16 @@ namespace LanDesktop.Direct
             Graphics g = e.Graphics;
             float s = g.DpiX / 96f;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            Art.Tile(g, new RectangleF(s, s, Width - 2 * s, Height - 2 * s), 14 * s,
-                Thixis.Dark ? Thixis.Input : Color.FromArgb(235, 246, 244), Color.FromArgb(125, Thixis.Line), s);
+            Art.Tile(g, new RectangleF(s, s, Width - 2 * s, Height - 2 * s), 6 * s,
+                Thixis.Dark ? Thixis.Input : Art.Gray(241), Thixis.Line, s);
             float x = 5 * s + (Width / 2f - 2 * s) * slide.Value;
             var tab = new RectangleF(x, 5 * s, Width / 2f - 8 * s, Height - 10 * s);
-            for (int i = 1; i <= 3; i++)
-            {
-                var shadow = RectangleF.Inflate(tab, i * s, i * s);
-                shadow.Offset(0, s);
-                Art.Tile(g, shadow, (10 + i) * s, Color.FromArgb(19 - 4 * i, Thixis.Dark ? Color.Black : Thixis.Blue), Color.Transparent, 0);
-            }
-            Art.Tile(g, tab, 10 * s, Thixis.Dark ? Thixis.Selection : Color.White,
-                Thixis.Dark ? Thixis.Line : Color.White, s);
+            bool highlight = Enabled && SystemInformation.HighContrast;
+            Color fill = highlight ? SystemColors.Highlight : Thixis.Dark ? Thixis.Selection : Thixis.Card;
+            Art.Tile(g, tab, 4 * s, fill, highlight ? fill : Thixis.Line, s);
+            Color marker = !Enabled ? Thixis.Muted : highlight ? SystemColors.HighlightText : Thixis.Teal;
+            using (var dot = new SolidBrush(marker))
+                g.FillEllipse(dot, x + 13 * s, Height / 2f - 3 * s, 6 * s, 6 * s);
         }
     }
 
@@ -390,9 +375,10 @@ namespace LanDesktop.Direct
             g.SmoothingMode = SmoothingMode.AntiAlias;
             float s = g.DpiX / 96f;
             var r = new RectangleF(2 * s, 2 * s, Width - 4 * s, Height - 4 * s);
-            Color rim = Art.Mix(Thixis.Line, Thixis.Lake, glow.Value);
-            Art.Tile(g, r, 11 * s, Thixis.Input, rim, (1 + glow.Value) * s);
-            Art.Icon(g, Symbol, 13 * s, Height / 2f - 9 * s, 18 * s, Thixis.Blue);
+            Color focus = SystemInformation.HighContrast ? Thixis.Ink : Thixis.Teal;
+            Color rim = Art.Mix(Thixis.Line, focus, glow.Value);
+            Art.Tile(g, r, 5 * s, Thixis.Input, rim, (1 + glow.Value) * s);
+            Art.Icon(g, Symbol, 13 * s, Height / 2f - 9 * s, 18 * s, Art.Mix(Thixis.Accent, focus, glow.Value));
         }
     }
 }

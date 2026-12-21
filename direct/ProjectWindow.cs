@@ -83,10 +83,11 @@ namespace LanDesktop.Direct
             if (selected)
             {
                 e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-                Art.Tile(e.Graphics, Rectangle.Inflate(bounds, -1, -1), 8 * scale,
+                Art.Tile(e.Graphics, Rectangle.Inflate(bounds, -1, -1), 4 * scale,
                     Thixis.Selection, Thixis.Line, scale);
             }
-            Art.Icon(e.Graphics, Glyph.Folder, 12 * scale, bounds.Top + bounds.Height / 2 - 10 * scale, 21 * scale, Thixis.Blue);
+            Art.Icon(e.Graphics, Glyph.Folder, 12 * scale, bounds.Top + bounds.Height / 2 - 10 * scale, 21 * scale,
+                selected ? Thixis.Teal : Thixis.Accent);
             var flags = TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix;
             var line = new Rectangle(left, bounds.Top, Math.Max(1, bounds.Width - left - right), bounds.Height / 2);
             TextRenderer.DrawText(e.Graphics, row.Name, Font, line, Thixis.Ink, flags | TextFormatFlags.EndEllipsis);
@@ -94,7 +95,7 @@ namespace LanDesktop.Direct
             TextRenderer.DrawText(e.Graphics, row.Detail, Font, line, Thixis.Muted, flags | TextFormatFlags.PathEllipsis);
             TextRenderer.DrawText(e.Graphics, row.ReadOnly ? "只读" : "读写", Font,
                 new Rectangle(bounds.Right - right, bounds.Top, right, bounds.Height),
-                row.ReadOnly ? Thixis.Muted : Thixis.Blue, flags | TextFormatFlags.HorizontalCenter);
+                row.ReadOnly ? Thixis.Muted : Thixis.Accent, flags | TextFormatFlags.HorizontalCenter);
             if (Projects.Focused) e.DrawFocusRectangle();
         }
     }

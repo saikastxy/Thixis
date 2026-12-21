@@ -10,6 +10,7 @@ using System.Runtime.InteropServices;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading;
+using System.Threading.Tasks;
 using LanDesktop.Controller;
 using Microsoft.Win32.SafeHandles;
 
@@ -42,14 +43,16 @@ namespace LanDesktop.Direct
     {
         public readonly MemoryStream Jpeg = new MemoryStream();
         public int Width, Height;
+        public bool SeparatePointer;
     }
 
-    internal enum DesktopOutput { Stopped, Frame, OpenTerminal }
+    internal enum DesktopOutput { Stopped, Frame, OpenTerminal, Performance }
 
     internal sealed class DesktopOutputQueue
     {
         private readonly object gate = new object();
         private CapturedFrame pending = new CapturedFrame();
+        private PerformanceSample performance;
         private bool ready, terminalRequested, stopped;
 
         public void Publish(ref CapturedFrame completed)
@@ -76,16 +79,33 @@ namespace LanDesktop.Direct
             }
         }
 
-        public DesktopOutput Take(ref CapturedFrame sending)
+        public void PublishPerformance(PerformanceSample sample)
         {
             lock (gate)
             {
-                while (!ready && !terminalRequested && !stopped) Monitor.Wait(gate);
+                if (stopped) return;
+                performance = sample;
+                Monitor.Pulse(gate);
+            }
+        }
+
+        public DesktopOutput Take(ref CapturedFrame sending, out PerformanceSample sample)
+        {
+            lock (gate)
+            {
+                sample = null;
+                while (!ready && !terminalRequested && performance == null && !stopped) Monitor.Wait(gate);
                 if (stopped) return DesktopOutput.Stopped;
                 if (terminalRequested)
                 {
                     terminalRequested = false;
                     return DesktopOutput.OpenTerminal;
+                }
+                if (performance != null)
+                {
+                    sample = performance;
+                    performance = null;
+                    return DesktopOutput.Performance;
                 }
                 CapturedFrame reusable = sending;
                 sending = pending;
@@ -154,9 +174,42 @@ namespace LanDesktop.Direct
             public readonly Stopwatch Age = Stopwatch.StartNew();
             public volatile bool Authenticated;
             private int closed;
+            private HostPerformance sampler;
+            private Task sampling;
+            private long lastPoll = -1000;
 
             public Peer(TcpClient client) { Client = client; }
             public bool Closed { get { return Interlocked.CompareExchange(ref closed, 0, 0) != 0; } }
+
+            // Only the authenticated reader calls this. Never block input on an
+            // adapter lookup, queue multiple samplers, or write TLS from the worker.
+            public void RequestPerformance(int requestId, uint localAddress)
+            {
+                long now = Age.ElapsedMilliseconds;
+                if (now - lastPoll < 1000 || (sampling != null && !sampling.IsCompleted)) return;
+                bool reset = now - lastPoll > 6000;
+                lastPoll = now;
+                sampling = Task.Run(delegate {
+                    if (Closed) return;
+                    if (sampler == null || reset)
+                    {
+                        if (sampler != null) sampler.Dispose();
+                        sampler = new HostPerformance(new IPAddress(Ipv4.Bytes(localAddress)));
+                    }
+                    PerformanceSample sample = sampler.Sample();
+                    sample.RequestId = requestId;
+                    Output.PublishPerformance(sample);
+                });
+            }
+
+            public void StopPerformance()
+            {
+                // The reader has exited. Release PDH after any in-flight query,
+                // without delaying input release or the next desktop connection.
+                if (sampling != null) sampling.ContinueWith(delegate(Task finished) {
+                    if (sampler != null) sampler.Dispose();
+                });
+            }
 
             public void Close()
             {
@@ -264,13 +317,14 @@ namespace LanDesktop.Direct
             }
         }
 
-        // Local configuration and pairing prompts stay private across reconnects.
+        // A one-time invitation never gets control of private dialogs. A control
+        // code authenticates the whole desktop, including Thixis's own windows.
         public void SetLocalDialogOpen(bool value)
         {
             lock (gate)
             {
-                localDialogOpen = value;
-                if (current != null) current.Input.SetPaused(value);
+                localDialogOpen = value && controlCode == null;
+                if (current != null) current.Input.SetPaused(localDialogOpen);
             }
         }
 
@@ -284,6 +338,11 @@ namespace LanDesktop.Direct
         public bool IsCurrentInput(IntPtr inputTag)
         {
             lock (gate) return IsCurrentInputLocked(inputTag);
+        }
+
+        public bool IsTrustedInput(IntPtr inputTag)
+        {
+            lock (gate) return controlCode != null && IsCurrentInputLocked(inputTag);
         }
 
         public bool RequestViewerTerminal(IntPtr inputTag)
@@ -340,26 +399,65 @@ namespace LanDesktop.Direct
             }
         }
 
+        // A slow screen blit or JPEG encode must not stall cursor sampling. There is
+        // no backlog: after a blocked TLS write we sample the current position again.
+        private void StreamPointer(SslStream tls, Peer peer, object writeGate)
+        {
+            try
+            {
+                using (DesktopCapture capture = new DesktopCapture())
+                using (FrameClock clock = new FrameClock())
+                {
+                    DesktopPointer sent = null;
+                    while (!peer.Closed)
+                    {
+                        DesktopPointer pointer = capture.SamplePointer(window.TransferWindowHandle);
+                        bool changed = !pointer.Matches(sent);
+                        if (changed)
+                        {
+                            lock (writeGate)
+                            {
+                                if (peer.Closed) break;
+                                HostDesktop.RequireAvailable();
+                                DesktopProtocol.WritePointer(tls, pointer, sent);
+                                sent = pointer;
+                            }
+                        }
+                        clock.WaitNext(changed);
+                    }
+                }
+            }
+            catch (InvalidOperationException ex) { if (!peer.Closed) Stop(ex.Message); }
+            catch (Exception) { }
+            finally { peer.Close(); }
+        }
+
         private void StreamDesktop(SslStream tls, Peer peer, uint address)
         {
             object writeGate = new object();
             FileTransfer files = null;
+            IDisposable terminal = null, clipboard = null;
             // Until a viewer requests a limit, capture the primary display at native size.
             int viewport = 0;
             long slowUntil = 0;
+            bool separatePointer = false;
+            Thread pointerSender = null;
             Thread writer = new Thread(delegate()
             {
                 CapturedFrame frame = new CapturedFrame();
                 try
                 {
                     DesktopOutput next;
-                    while ((next = peer.Output.Take(ref frame)) != DesktopOutput.Stopped)
+                    PerformanceSample sample;
+                    while ((next = peer.Output.Take(ref frame, out sample)) != DesktopOutput.Stopped)
                         lock (writeGate)
                         {
                             if (peer.Closed) break;
                             HostDesktop.RequireAvailable();
                             if (next == DesktopOutput.OpenTerminal)
                                 DesktopProtocol.WriteTag(tls, DesktopProtocol.OpenViewerTerminal);
+                            else if (next == DesktopOutput.Performance)
+                                DesktopProtocol.WritePerformance(tls, sample);
                             else
                             {
                                 long start = Stopwatch.GetTimestamp();
@@ -368,6 +466,15 @@ namespace LanDesktop.Direct
                                 long end = Stopwatch.GetTimestamp();
                                 if (end - start > Stopwatch.Frequency / 50)
                                     Volatile.Write(ref slowUntil, end + 2 * Stopwatch.Frequency);
+                                // Wait for an actually delivered clean frame. The queue
+                                // can replace any number of captures during negotiation.
+                                if (frame.SeparatePointer && pointerSender == null)
+                                {
+                                    var sender = new Thread(delegate() { StreamPointer(tls, peer, writeGate); })
+                                        { IsBackground = true, Name = "LanDesktop pointer sender" };
+                                    sender.Start();
+                                    pointerSender = sender;
+                                }
                             }
                         }
                 }
@@ -382,12 +489,47 @@ namespace LanDesktop.Direct
                     while (!peer.Closed)
                     {
                         int tag = DesktopProtocol.ReadTag(tls);
-                        if (tag == DesktopProtocol.EnableTerminalShortcut)
+                        if (tag == DesktopProtocol.EnablePointer)
+                            Volatile.Write(ref separatePointer, true);
+                        else if (tag == DesktopProtocol.EnableTerminalShortcut)
                             peer.TerminalShortcutEnabled = true;
+                        else if (tag == DesktopProtocol.StartAgentTerminal || tag == DesktopProtocol.StopAgentTerminal ||
+                            tag == DesktopProtocol.StartClipboard || tag == DesktopProtocol.StopClipboard)
+                        {
+                            if (controlCode == null) throw new InvalidDataException("临时邀请不能启动关联服务。");
+                            bool clip = tag == DesktopProtocol.StartClipboard || tag == DesktopProtocol.StopClipboard;
+                            IDisposable service = clip ? clipboard : terminal;
+                            if (tag == DesktopProtocol.StopAgentTerminal || tag == DesktopProtocol.StopClipboard)
+                            {
+                                if (service != null) service.Dispose();
+                                if (clip) clipboard = null;
+                                else terminal = null;
+                                continue;
+                            }
+                            if (service != null) throw new InvalidDataException("关联服务已经开启。");
+                            VerifyPeer(address);
+                            byte[] key = new byte[DesktopProtocol.TerminalKeyBytes];
+                            try
+                            {
+                                using (var rng = System.Security.Cryptography.RandomNumberGenerator.Create()) rng.GetBytes(key);
+                                service = window.StartAttachedService(this, local.Address, address, Convert.ToBase64String(key), clip);
+                                if (clip) clipboard = service;
+                                else terminal = service;
+                                lock (writeGate)
+                                {
+                                    if (peer.Closed) break;
+                                    tls.WriteByte(clip ? DesktopProtocol.ClipboardReady : DesktopProtocol.TerminalReady);
+                                    tls.WriteByte(service == null ? (byte)0 : (byte)key.Length);
+                                    if (service != null) tls.Write(key, 0, key.Length);
+                                    tls.Flush();
+                                }
+                            }
+                            finally { Array.Clear(key, 0, key.Length); }
+                        }
                         else if (tag == DesktopProtocol.EnableFileTransfer && files == null)
                         {
                             files = new FileTransfer(tls, writeGate, delegate { peer.Close(); },
-                                agentRoot: FileTransfer.HostAgentRoot);
+                                agentRoot: FileTransfer.HostAgentRoot, trustedController: controlCode != null);
                             window.ShowFiles(this, files);
                         }
                         else if (files != null && FileTransfer.IsPacket(tag)) files.ReadPacket(tag);
@@ -396,6 +538,8 @@ namespace LanDesktop.Direct
                             DesktopInput input = DesktopProtocol.ReadInput(tls, tag);
                             if (input.Kind == InputKind.Viewport)
                                 Interlocked.Exchange(ref viewport, (input.X << 16) | input.Y);
+                            else if (input.Kind == InputKind.RequestPerformance)
+                                peer.RequestPerformance(input.X, local.Address);
                             else peer.Input.Apply(input);
                         }
                     }
@@ -424,8 +568,9 @@ namespace LanDesktop.Direct
                         }
                         int bounds = Volatile.Read(ref viewport);
                         bool slowLink = Stopwatch.GetTimestamp() < Volatile.Read(ref slowUntil);
+                        frame.SeparatePointer = Volatile.Read(ref separatePointer);
                         bool changed = capture.Capture(frame.Jpeg, new Size(bounds >> 16, bounds & 65535),
-                            out frame.Width, out frame.Height, window.TransferWindowHandle, slowLink);
+                            out frame.Width, out frame.Height, window.TransferWindowHandle, slowLink, frame.SeparatePointer);
                         if (changed) peer.Output.Publish(ref frame);
                         clock.WaitNext(changed);
                     }
@@ -435,7 +580,11 @@ namespace LanDesktop.Direct
             {
                 peer.Close();
                 if (writerStarted) writer.Join();
+                if (pointerSender != null) pointerSender.Join();
                 reader.Join();
+                peer.StopPerformance();
+                if (terminal != null) terminal.Dispose();
+                if (clipboard != null) clipboard.Dispose();
                 if (files != null) files.Dispose();
             }
         }

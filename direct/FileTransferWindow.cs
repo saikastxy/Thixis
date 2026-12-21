@@ -222,25 +222,27 @@ namespace LanDesktop.Direct
 
     internal sealed class FileTransferWindow : AcrylicWindow
     {
+        protected override bool PreserveOuterSize { get { return true; } }
         private static readonly Color Ink = Thixis.Ink;
         private static readonly string[] SizeUnits = { "B", "KB", "MB", "GB", "TB" };
         private readonly Font headingFont = new Font("Microsoft YaHei UI", 12F, FontStyle.Bold);
         private readonly ImageList icons = new ImageList { ColorDepth = ColorDepth.Depth32Bit, ImageSize = SystemInformation.SmallIconSize };
-        private readonly Bitmap folderIcon = ShellIcon(true), documentIcon = ShellIcon(false);
+        private readonly Bitmap folderIcon = FileIcon(Glyph.Folder), documentIcon = FileIcon(Glyph.Document);
         private readonly FileTransfer files;
         private readonly LocalFileBrowser local = new LocalFileBrowser();
         private readonly ListView remote = MakeList("对方发来的文件", "文件名", "状态", "大小");
         private readonly ListView jobs = MakeList("传输列表", "文件名", "方向", "状态", "大小", "本机路径");
         private readonly Button send = MakeButton("发送 →"), receive = MakeButton("← 接收");
         private readonly Button decline = MakeButton("拒收"), cancel = MakeButton("取消任务"), clear = MakeButton("清除已结束任务");
+        private readonly Button import = MakeButton("导入为项目");
         private readonly TextBox saveName = new TextBox { Dock = DockStyle.Fill, MaxLength = 255, AccessibleName = "保存文件名" };
         private readonly Label notice = new Label { Dock = DockStyle.Fill, AutoEllipsis = true, UseMnemonic = false,
-            TextAlign = ContentAlignment.MiddleLeft, ForeColor = Thixis.Dark ? Color.FromArgb(255, 194, 134) : Color.FromArgb(151, 67, 28) };
+            TextAlign = ContentAlignment.MiddleLeft, ForeColor = Ink };
         private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 200 };
         private FileOffer shownOffer;
         private Guid lastFinishedReceive;
 
-        public FileTransferWindow(FileTransfer session, string peer)
+        public FileTransferWindow(FileTransfer session, string peer, Action<string> importArchive = null)
         {
             files = session;
             Text = "文件传输";
@@ -279,7 +281,12 @@ namespace LanDesktop.Direct
             destination.Controls.Add(saveName, 1, 0);
             inbox.Controls.Add(destination, 0, 2);
             right.Controls.Add(inbox, 0, 1);
-            var tasksBar = Header("传输列表", cancel, clear);
+            var tasksBar = Header("传输列表", import, cancel, clear);
+            import.Visible = importArchive != null;
+            import.Click += delegate {
+                var selected = Selection(jobs);
+                if (importArchive != null && CanImport(selected)) importArchive(selected.LocalPath);
+            };
             tasksBar.Padding = new Padding(0, 6, 0, 1);
             layout.Controls.Add(tasksBar, 0, 1);
             layout.SetColumnSpan(tasksBar, 2);
@@ -355,7 +362,7 @@ namespace LanDesktop.Direct
                 list.DrawItem += delegate(object sender, DrawListViewItemEventArgs e) { e.DrawDefault = true; };
                 list.DrawSubItem += delegate(object sender, DrawListViewSubItemEventArgs e) { e.DrawDefault = true; };
                 list.DrawColumnHeader += delegate(object sender, DrawListViewColumnHeaderEventArgs e) {
-                    using (var fill = new SolidBrush(Color.FromArgb(40, 60, 64)))
+                    using (var fill = new SolidBrush(Art.Gray(52)))
                         e.Graphics.FillRectangle(fill, e.Bounds);
                     using (var line = new Pen(Thixis.Line))
                         e.Graphics.DrawLine(line, e.Bounds.Right - 1, e.Bounds.Top, e.Bounds.Right - 1, e.Bounds.Bottom);
@@ -366,29 +373,13 @@ namespace LanDesktop.Direct
             return list;
         }
 
-        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-        private struct ShellFileInfo
+        private static Bitmap FileIcon(Glyph symbol)
         {
-            public IntPtr Icon;
-            public int Index;
-            public uint Attributes;
-            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string DisplayName;
-            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 80)] public string TypeName;
-        }
-        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-        private static extern IntPtr SHGetFileInfo(string path, uint attributes, out ShellFileInfo info, uint size, uint flags);
-        [DllImport("user32.dll")]
-        private static extern bool DestroyIcon(IntPtr icon);
-
-        private static Bitmap ShellIcon(bool directory)
-        {
-            ShellFileInfo info;
-            // SHGFI_ICON | SMALLICON | USEFILEATTRIBUTES obtains stock images without opening any user file.
-            if (SHGetFileInfo(directory ? "folder" : "document", directory ? 0x10u : 0x80u, out info,
-                (uint)Marshal.SizeOf(typeof(ShellFileInfo)), 0x111) == IntPtr.Zero || info.Icon == IntPtr.Zero)
-                return SystemIcons.Application.ToBitmap();
-            try { using (Icon icon = Icon.FromHandle(info.Icon)) return icon.ToBitmap(); }
-            finally { DestroyIcon(info.Icon); }
+            Size size = SystemInformation.SmallIconSize;
+            var image = new Bitmap(size.Width, size.Height);
+            using (var g = Graphics.FromImage(image))
+                Art.Icon(g, symbol, 0, 0, Math.Min(size.Width, size.Height), Thixis.Accent);
+            return image;
         }
 
         internal static void FitColumns(ListView list, params int[] percentages)
@@ -490,6 +481,13 @@ namespace LanDesktop.Direct
             receive.Enabled = pending && local.CurrentDirectory != null && saveName.TextLength != 0;
             FileTransferEntry selected = Selection(jobs);
             cancel.Enabled = selected != null && selected.CanCancel;
+            import.Enabled = CanImport(selected);
+        }
+
+        private static bool CanImport(FileTransferEntry selected)
+        {
+            return selected != null && selected.Saved && !selected.Outgoing &&
+                String.Equals(Path.GetExtension(selected.LocalPath), ".zip", StringComparison.OrdinalIgnoreCase);
         }
 
         private static void SyncRows(ListView list, List<FileTransferEntry> entries, bool peerOnly)

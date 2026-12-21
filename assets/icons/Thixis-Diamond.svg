@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="-48 -48 96 96" width="1024" height="1024" role="img" aria-labelledby="title">
   <title id="title">Thixis Diamond</title>
-  <g fill="#0E3539">
+  <g fill="#232323">
     <path d="M-1.5 -7.5 L-36 -42 L-42 -36 L-7.5 -1.5 Z M-26 -42 L26 -42 L21 -37 L2.5 -37 L2.5 -18.5 L0 -16 L-2.5 -18.5 L-2.5 -37 L-21 -37 Z"/>
     <path transform="rotate(90)" d="M-1.5 -7.5 L-36 -42 L-42 -36 L-7.5 -1.5 Z M-26 -42 L26 -42 L21 -37 L2.5 -37 L2.5 -18.5 L0 -16 L-2.5 -18.5 L-2.5 -37 L-21 -37 Z"/>
     <path transform="rotate(180)" d="M-1.5 -7.5 L-36 -42 L-42 -36 L-7.5 -1.5 Z M-26 -42 L26 -42 L21 -37 L2.5 -37 L2.5 -18.5 L0 -16 L-2.5 -18.5 L-2.5 -37 L-21 -37 Z"/>

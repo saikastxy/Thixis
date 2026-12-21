@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1464 360" width="1464" height="360" role="img" aria-labelledby="title">
+  <title id="title">Thixis</title>
+  <style>
+    .paper { fill: #fafafa }
+    .dot { fill: #cecece }
+    .ink { fill: #232323 }
+    .accent { fill: #008582 }
+    @media (prefers-color-scheme: dark) {
+      .paper { fill: #171717 }
+      .dot { fill: #494949 }
+      .ink { fill: #f2f2f2 }
+      .accent { fill: #31cfbf }
+    }
+  </style>
+  <defs>
+    <pattern id="matrix" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle class="dot" cx="12" cy="12" r="1.8"/>
+    </pattern>
+    <path id="tee" d="M-27 -42H27L22 -37H2.5V-17.5L0 -15L-2.5 -17.5V-37H-22Z"/>
+    <path id="diamond" d="M30 -36L36 -42L42 -36L36 -30Z"/>
+  </defs>
+  <rect class="paper" width="1464" height="360"/>
+  <path fill="url(#matrix)" fill-rule="evenodd" d="M0 0H1464V360H0Z M624 72H840V288H624Z"/>
+  <g class="ink" transform="translate(732 180) scale(2)">
+    <path d="M-32 -26L-26 -32L0 -6L26 -32L32 -26L6 0L32 26L26 32L0 6L-26 32L-32 26L-6 0Z"/>
+    <use href="#tee"/>
+    <use href="#tee" transform="rotate(90)"/>
+    <use href="#tee" transform="rotate(180)"/>
+    <use href="#tee" transform="rotate(270)"/>
+    <use href="#diamond" class="accent"/>
+    <use href="#diamond" transform="rotate(90)"/>
+    <use href="#diamond" transform="rotate(180)"/>
+    <use href="#diamond" transform="rotate(270)"/>
+  </g>
+</svg>

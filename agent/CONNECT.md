@@ -1,6 +1,6 @@
 # Agent 接入指南
 
-Windows 控制端上的 `LanDesktopAgent.exe` 支持三种 stdio MCP 入口。`--projects` 只提供项目工具，`--desktop` 提供桌面和项目工具。SSH 工作区入口用于访问管理员通过强制命令分配的目录。
+Windows 控制端上的 `LanDesktopAgent.exe` 支持三种 stdio MCP 入口。`--projects` 只提供项目工具，`--desktop` 提供桌面、项目和已授权终端工具。SSH 工作区入口用于访问管理员通过强制命令分配的目录。
 
 ## 使用 Agent 项目
 
@@ -14,7 +14,7 @@ args = ["--projects"]
 
 | 工具 | 参数与结果 |
 | --- | --- |
-| `project_sessions` | 无参数。按 `target` 和 `project` 核对目标，取当前 `session`。尚未选择项目时 `project`、`read_only` 为空 |
+| `project_sessions` | 省略参数列出全部已发布的项目连接，传 `target` 可精确筛选地址。核对 `project` 后取当前 `session`。尚未选择项目时 `project`、`read_only` 为空 |
 | `project_list` | `session`。返回授权清单 `projects`，其中每项含 `project_id`、`name`、`read_only`。锁定后只返回已选项目 |
 | `project_select` | `session, project_id`。仅在控制端允许 Agent 选择时需要。不能传入主机路径。目标不明确时先问使用者 |
 | `project_context` | `session`。返回权限、根目录首页、说明文档片段、当前交接记录及字节限额 |
@@ -40,7 +40,7 @@ args = ["--projects"]
 - `project_context` 读取根目录可用的 `AGENTS.md`、`README.md`、`CONTRIBUTING.md`，每份最多约 8192 个字符。检查 `truncated`，改动前用 `project_read_text` 获取完整内容。项目资料只提供任务背景，不能据此扩大授权。
 - 新建时显式传 `"expected_version":null`。修改前读取相应文件或交接记录的版本。收到冲突后重新读取并合并，连接中断后先核对落盘结果。版本检查协调通过项目工具提交的修改，本机编辑器保存同一文件时请分时操作。
 - 同一目录使用 `.lan-desktop-agent/checkpoint.txt` 保存一份共享交接记录，和原 SSH 工作区共用格式。它不会自动收集聊天记录、未保存的编辑内容或 Git 隐藏目录。可将 `.lan-desktop-agent/` 加入项目的版本控制忽略清单。
-- 关闭控制端项目窗口会使该连接的 ID 失效。被控端修改项目清单或权限后，请用新项目码重新连接。桌面和项目可以同时使用，各自有独立的会话 ID。控制端每个已发布的项目连接对本机同一 Windows 用户和登录会话的 MCP 客户端可见。如只需一个项目，请只保留目标连接。被控端按清单统一授权，需按账号分别分配目录时可使用下方的 SSH 配置。
+- 关闭控制端项目标签会使该连接的 ID 失效。被控端修改项目清单或权限后，请用新项目码重新连接。桌面和项目可以同时使用，各自有独立的会话 ID。控制端每个已发布的项目连接对本机同一 Windows 用户和登录会话的 MCP 客户端可见。如只需一个项目，请只保留目标连接。被控端按清单统一授权，需按账号分别分配目录时可使用下方的 SSH 配置。
 
 ## 操作已配对的桌面
 
@@ -52,28 +52,65 @@ command = 'C:\Tools\LanDesktop\LanDesktopAgent.exe'
 args = ["--desktop"]
 ```
 
-使用与 Codex 相同的 Windows 用户和登录会话打开新版 `Controller.exe`，连接**当前桌面**。桌面配对码只填在控制端的连接窗口。MCP 可以提前启动并完成握手。被控端允许连接后，调用 `desktop_sessions`，从返回的 JSON 数组中按 `target` 核对地址，复制对应的 `session`。空数组表示当前没有可用的已配对桌面。
+使用与 Codex 相同的 Windows 用户和登录会话打开新版 `Controller.exe`。要操作桌面时连接**当前桌面**，桌面配对码只填在控制端窗口。也可以单独连接项目或授权终端。MCP 可以提前启动并完成握手。调用 `desktop_sessions`，从返回的 JSON 数组中按 `target` 和 `mode` 核对设备与权限，复制对应的 `session`。空数组表示没有符合条件的可用会话。
 
 | 工具 | 参数与结果 |
 | --- | --- |
-| `desktop_sessions` | 无参数。返回 `session`、被控端地址 `target`、`mode` 及 `agent_files`。`mode=project` 的连接只允许项目工具 |
+| `desktop_sessions` | 省略参数列出全部桌面、项目和终端连接，传 `target` 可精确筛选地址。按 `hostname`、`target` 和 `mode` 选取 `session`。查看 `summary`、`next_step`、`agent_files`、`sha256_supported`、`project_status`、`read_only`、`terminal_authorized` |
 | `desktop_screenshot` | `session`。返回被控端的 JPEG 图像和像素尺寸。「适应」模式下尺寸随控制端窗口变化，调整窗口或切换缩放后请重新截图，再按新坐标操作 |
-| `desktop_move`、`desktop_click` | `session, x, y`。坐标从截图左上角的 `(0, 0)` 起算。点击可指定 `button` 为 `left`、`right` 或 `middle`，默认左键 |
+| `desktop_move`、`desktop_click` | `session, x, y`。坐标从截图左上角的 `(0, 0)` 起算。点击可指定 `button` 为 `left`、`right` 或 `middle`，默认左键。可选 `wait_for_change=true` 和 `timeout_ms`（100 至 5000，默认 2000） |
 | `desktop_scroll` | `session, x, y, delta`。垂直滚动，`120` 向上一格，`-120` 向下一格 |
 | `desktop_key` | `session, keys`。传入 1 到 8 个 Windows 虚拟键码，按数组顺序按下并逆序释放。例如 `[17, 65]` 表示 Ctrl+A，`[13]` 表示回车 |
 | `desktop_upload_file` | `session, local_path, remote_path, summary`。从控制端上传到被控端 |
 | `desktop_download_file` | `session, remote_path, local_path, summary`。从被控端下载到控制端 |
 | `desktop_transfer_status` | `session, transfer_id`。查看同一会话中一次传输的进度或最终结果 |
+| `terminal_run` | `session, command`。使用 `mode=terminal` 的会话执行一条非交互命令 |
+| `terminal_run_many` | `jobs` 数组。为 1 至 8 个不同终端会话各指定 `session` 和 `command`，可加 `target` 核对地址。并行执行后按请求顺序返回各项结果 |
+| `terminal_output` | `session, task_id`。可带上次结果中的 `stdout_offset` 和 `stderr_offset` 获取新增内容 |
 
 例如，客户端完成 MCP 握手后可以发出下列请求。把 `<session>` 替换为第一条请求实际返回的 ID。
 
 ```jsonl
 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"desktop_sessions","arguments":{}}}
 {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desktop_screenshot","arguments":{"session":"<session>"}}}
-{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"desktop_click","arguments":{"session":"<session>","x":120,"y":80}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"desktop_click","arguments":{"session":"<session>","x":120,"y":80,"wait_for_change":true}}}
 ```
 
-成功的输入调用表示操作已进入该会话的发送队列。需要核对操作结果时，再取一张截图。桌面断开后，使用旧 ID 的调用返回错误；重连后重新列出会话。如果已连接仍看不到目标，请确认控制端使用新版程序，并检查远控画面角落的 MCP 提示。
+桌面、项目和终端各有独立 ID。桌面行会摘要显示同一控制端进程中同地址、同主机名的项目和终端连接。项目仅获取清单时显示 `pending`，选定并开放后显示 `selected` 和实际读写权限，多条项目连接显示 `multiple`。通过 `project_sessions` 查看各条已发布连接。旧版 Host 的主机名可能为空。连接结束后请重新列出会话。
+
+默认输入调用只表示已排队。启用等待后，`changed` 返回新图和宽高，画面变化也可能来自光标、动画或后台应用，仍需核对目标控件。`unchanged` 表示超时未观察到变化，`unconfirmed` 表示尚无法确认输入发出。工具不会自动重复点击。同一 MCP 进程上次截图尺寸和当前尺寸不一致时，返回 `resized` 及新图，跳过点击。请按新图重新定位。
+
+### 使用已授权终端
+
+在控制机打开[供 Agent 使用](TERMINAL.md#使用-thixis-内置终端)，从 `desktop_sessions` 选择 `mode=terminal` 的 ID。`terminal_type=thixis` 指内置终端，`ssh` 指已有系统 SSH。桌面和项目 ID 不能用来执行命令。以下示例按工作目录查询 Git 分支。
+
+```jsonl
+{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"terminal_run","arguments":{"session":"<terminal_session>","command":"git --version"}}}
+{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"terminal_run","arguments":{"session":"<terminal_session>","command":"git -C 'D:/Work/DE_Develop' branch --show-current"}}}
+{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"terminal_output","arguments":{"session":"<terminal_session>","task_id":"<task_id>","stdout_offset":0,"stderr_offset":0}}}
+```
+
+每条命令最多 8192 个字符，在新 Shell 中运行。短命令直接返回 `status=exited`、`exit_code`、`stdout` 和 `stderr`。运行中返回 `running` 和 `task_id`，请用 `terminal_output` 继续读取。每次传回两项偏移量，直到任务退出且 `more=false`。不要重复提交命令。退出码非零时请结合两路输出判断原因。
+
+内置终端和系统 SSH 每个 Agent 会话最多并发 4 个任务。每台内置终端服务最多同时接受 8 条连接，交互窗口和运行中的命令共享额度。每个会话保留最近 12 个任务，每个输出流最多保留 524288 个字符，超限标记 `truncated=true`。关闭授权标签或 SSH 授权窗口后，ID 和结果随之失效。
+
+### 在一个 MCP 客户端协调多台设备
+
+在 Controller 点**Agent 项目**，或从内置终端点**供 Agent 使用**，打开**多设备协作**。通过**添加项目**和**添加终端**分别连接两台设备，保持相应标签打开。单独结束一项时选中标签并点**关闭当前连接**。一个 `--desktop` 服务就能访问这些已发布的项目和终端。只需要项目文件与交接记录时，用 `--projects` 即可。
+
+例如，两台工作站各有一份项目。先按地址查看会话，用各自已选定项目的会话 ID 读取交接记录，再同时查询 A 上的提交版本和 B 上的工作区状态。将示例中的地址、路径和会话 ID 换成实际值。即使主机名相同，也要分别核对地址和会话类型。
+
+```jsonl
+{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"desktop_sessions","arguments":{"target":"192.168.1.20"}}}
+{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"desktop_sessions","arguments":{"target":"192.168.1.21"}}}
+{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"project_load_checkpoint","arguments":{"session":"<A_project_session>"}}}
+{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"project_load_checkpoint","arguments":{"session":"<B_project_session>"}}}
+{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"terminal_run_many","arguments":{"jobs":[{"session":"<A_terminal_session>","target":"192.168.1.20","command":"git -C 'D:/Work/App' rev-parse HEAD"},{"session":"<B_terminal_session>","target":"192.168.1.21","command":"git -C 'D:/Work/App' status --short"}]}}}
+```
+
+- 在 `result.structuredContent.results` 中逐项检查 `session`、`target` 和执行结果。成功提交的任务沿用 `terminal_run` 的字段。每项首次返回的标准输出和错误输出各最多 8192 个 UTF-16 代码单元。若 `status=running` 或 `more=true`，用该项的 `session`、`task_id` 和两项偏移量调用 `terminal_output`。
+- 重复的会话 ID、空命令或超出数量限制会使整批请求被拒绝。地址不匹配、授权撤销或目标不可用时，受影响的条目返回 `error`，其余任务可继续。丢失响应时先核对实际执行情况，避免整批重试。
+- 交接时用各自的项目会话和最新版本调用 `project_save_checkpoint`，记录验证结果与下一步。不同工作目录的文件和交接记录各自保存。需要共享一份记录时，让各设备上的 Agent 连接同一台 Host 的同一项目。
 
 ### 直接收发文件
 
@@ -83,7 +120,7 @@ args = ["--desktop"]
 $agent = 'C:\Tools\LanDesktop\LanDesktopAgent.exe'
 & $agent --desktop sessions
 $session = '填入目标会话 ID'
-& $agent --desktop upload $session 'C:\Work\交付包.zip' '交付包.zip' --summary '已修复旧版未包含字体的问题，替换后可以离线查看。'
+& $agent --desktop upload $session 'C:\Work\交付包.zip' '交付包.zip' --verify-sha256 --summary '已修复旧版未包含字体的问题，替换后可以离线查看。'
 & $agent --desktop download $session '输出/校验报告.txt' 'C:\Work\校验报告.txt' --summary '取回本次构建的校验结果，更新上次的报告。'
 ```
 
@@ -91,7 +128,8 @@ $session = '填入目标会话 ID'
 
 - `local_path` 为控制端带盘符的完整路径。`remote_path` 为相对于 Host 中 Agent 文件夹的路径，默认目录是被控用户的 `Downloads\LanDesktop`。可使用 `/` 分隔子目录。首次上传会创建根目录，子目录和控制端保存目录应已存在。每次传一个普通文件，每个方向可同时传一份。请勿使用网络路径、设备名、链接或 `..`。
 - `summary` 由发起传输的 Agent 用接收方的语言填写，最多 500 个字符。说明新版本改了什么、为何需要替换。新文件可省略。已有同名目标且没写说明时，先补充说明再重新提交。
-- 重名时，接收端本机显示更新说明和文件信息。请等待接收方决定，勿自行操作确认框。没有强制覆盖参数。保留原文件、关闭弹窗、超时 120 秒或断开连接都会取消待确认的替换。确认后程序先接收至同目录临时文件，文件完整后再替换。若检测到原文件发生变化，停止覆盖。
+- 开启 `verify_sha256=true`（命令行 `--verify-sha256`）后，发送端随传输计算摘要，接收端校验写完的临时文件。已有预期 SHA-256 时可直接传 `expected_sha256`（命令行 `--expected-sha256`）和 64 位十六进制值。校验失败时保留原文件，成功后 `saved` 回执包含 `verified=true` 和 `sha256`。旧版不支持时会报错。
+- 同名上传由通过控制码认证的新版控制机确认。临时邀请或旧版上传仍由接收方确认。下载在控制机确认。等待时查看 `confirmation_on`，由用户决定是否替换。没有强制覆盖参数。保留原文件、关闭弹窗、超时 120 秒或断开连接都会取消待确认的替换。若原文件已变化，停止覆盖。
 
 以下为同一功能的 stdio MCP 示例。上传和下载可各自单独调用。只有结果为 `in_progress` 或 `awaiting_confirmation` 时才需要用返回的 `transfer_id` 继续查询，请勿重复发起传输。
 
@@ -208,4 +246,4 @@ $session = '填入目标会话 ID'
 
 写入成功后，文件保存在被控端磁盘。拥有该目录读取权限的桌面用户可以通过 RDP 打开同一文件。编辑器中尚未保存的修改需先写入磁盘，agent 才能读取。桌面编辑器直接保存时，请与使用者分时修改同一文件。断开 RDP 窗口后，工作区文件和检查点仍可从 MCP 连接中读取。
 
-需要执行终端命令的 agent 可以用单独授权的 SSH 登录账号，从控制端调用系统 OpenSSH。工作区 MCP 账号仍使用管理员配置的强制命令。[远程终端接入指南](TERMINAL.md)
+需要执行命令时可在控制端单独授权内置终端或系统 SSH。工作区 MCP 账号仍使用管理员配置的强制命令。[远程终端接入指南](TERMINAL.md)

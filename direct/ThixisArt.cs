@@ -7,8 +7,8 @@ namespace LanDesktop.Direct
 {
     internal enum Glyph
     {
-        None, Desktop, Users, Key, Shield, Network, Refresh, Terminal, Folder, Clipboard,
-        Connect, Share, Stop, Eye, Hidden, Copy, Check, Zoom, Fit, Power, Collapse, Expand, Info
+        None, Desktop, Users, Key, Shield, Network, Refresh, Terminal, Folder, Document, Clipboard,
+        Connect, Share, Stop, Eye, Hidden, Copy, Check, Zoom, Fit, Power, Collapse, Expand, Info, Performance
     }
 
     // Vector paths are shared by the app icon, the acrylic controls and the viewer.
@@ -45,7 +45,10 @@ namespace LanDesktop.Direct
                 (int)(a.G + (b.G - a.G) * t), (int)(a.B + (b.B - a.B) * t));
         }
 
-        public static readonly Color Ink = Color.FromArgb(14, 53, 57);
+        public static Color Gray(int value) { return Color.FromArgb(value, value, value); }
+        public static readonly Color Ink = Gray(35);
+        public static readonly Color LightTeal = Color.FromArgb(0, 133, 130);
+        public static readonly Color DarkTeal = Color.FromArgb(49, 207, 191);
 
         // Centered on an 84-unit square. The T's cap and tip follow the 45-degree cuts of the X.
         private static PointF[] Cross(float end, float offset)
@@ -78,10 +81,10 @@ namespace LanDesktop.Direct
 
         public static void Mark(Graphics g, float x, float y, float size)
         {
-            Mark(g, x, y, size, Ink);
+            Mark(g, x, y, size, Ink, LightTeal);
         }
 
-        public static void Mark(Graphics g, float x, float y, float size, Color color)
+        public static void Mark(Graphics g, float x, float y, float size, Color color, Color accent)
         {
             if (size <= 0) return;
             var saved = g.Save();
@@ -93,12 +96,13 @@ namespace LanDesktop.Direct
                 g.PixelOffsetMode = PixelOffsetMode.Half;
                 bool small = size < 24;
                 using (var ink = new SolidBrush(color))
+                using (var highlight = new SolidBrush(accent))
                 {
                     g.FillPolygon(ink, small ? SmallX : MarkX);
                     for (int side = 0; side < 4; side++)
                     {
                         g.FillPolygon(ink, small ? SmallT : MarkT);
-                        if (!small) g.FillPolygon(ink, Diamond);
+                        if (!small) g.FillPolygon(side == 0 ? highlight : ink, Diamond);
                         g.RotateTransform(90);
                     }
                 }
@@ -145,6 +149,9 @@ namespace LanDesktop.Direct
                         g.DrawArc(p, 3, 3, 18, 18, 180, 142); Lines(g, p, 20, 3, 20, 8, 15, 8);
                         g.DrawArc(p, 3, 3, 18, 18, 0, 142); Lines(g, p, 4, 21, 4, 16, 9, 16);
                         break;
+                    case Glyph.Performance:
+                        Lines(g, p, 2, 13, 6, 13, 9, 4, 14, 20, 17, 10, 19, 13, 22, 13);
+                        break;
                     case Glyph.Terminal:
                         using (var frame = Round(new RectangleF(2, 4, 20, 16), 3)) g.DrawPath(p, frame);
                         Lines(g, p, 7, 9, 10, 12, 7, 15); g.DrawLine(p, 13, 15, 17, 15);
@@ -152,6 +159,12 @@ namespace LanDesktop.Direct
                     case Glyph.Folder:
                         Lines(g, p, 2, 18, 2, 5, 3, 4, 9, 4, 12, 7, 21, 7, 22, 8, 22, 18, 20, 20, 4, 20, 2, 18);
                         g.DrawLine(p, 3, 11, 21, 11);
+                        break;
+                    case Glyph.Document:
+                        Lines(g, p, 5, 2, 14, 2, 19, 7, 19, 22, 5, 22, 5, 2);
+                        Lines(g, p, 14, 2, 14, 7, 19, 7);
+                        g.DrawLine(p, 9, 12, 15, 12);
+                        g.DrawLine(p, 9, 16, 13, 16);
                         break;
                     case Glyph.Clipboard:
                         using (var clip = Round(new RectangleF(8, 2, 8, 5), 2)) g.DrawPath(p, clip);

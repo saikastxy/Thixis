@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 744 216" width="744" height="216" role="img" aria-labelledby="title">
+  <title id="title">桌面共享 · 两块屏幕上的指针指向同一处</title>
+  <style>
+    .paper { fill: #fafafa }
+    .dot { fill: #cecece }
+    .ink { stroke: #232323 }
+    .accent { fill: #008582 }
+    @media (prefers-color-scheme: dark) {
+      .paper { fill: #171717 }
+      .dot { fill: #494949 }
+      .ink { stroke: #f2f2f2 }
+      .accent { fill: #31cfbf }
+    }
+  </style>
+  <defs>
+    <pattern id="matrix" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle class="dot" cx="12" cy="12" r="1.8"/>
+    </pattern>
+    <g id="desktop">
+      <path class="ink" fill="none" stroke-width="8" d="M-72 -60H72V36H-72Z M0 36V60 M-36 60H36"/>
+      <path class="accent" d="M-22 -36L29 -15L7 -8L0 14Z"/>
+    </g>
+  </defs>
+  <rect class="paper" width="744" height="216"/>
+  <path fill="url(#matrix)" fill-rule="evenodd" d="M0 0H744V216H0Z M144 24H312V192H144Z M432 24H600V192H432Z"/>
+  <use href="#desktop" x="228" y="108"/>
+  <use href="#desktop" x="516" y="108"/>
+  <g class="accent">
+    <circle cx="348" cy="108" r="5"/>
+    <circle cx="372" cy="108" r="5"/>
+    <circle cx="396" cy="108" r="5"/>
+  </g>
+</svg>

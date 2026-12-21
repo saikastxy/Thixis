@@ -12,7 +12,7 @@ namespace LanDesktop.Controller
         private struct Sample
         {
             public int Index, RaisedIndex;
-            public byte Tint, Shade, Coverage;
+            public byte Tint, Shade, Coverage, Diffusion;
         }
 
         private readonly Sample[] map;
@@ -56,13 +56,15 @@ namespace LanDesktop.Controller
                 double light = -nx * .48 - ny * .86;
                 double rim = Math.Max(0, 1 - Math.Abs(d + 1) / 1.6);
                 double highlight = rim * (.50 + .46 * light) + edge * edge * .20 * Math.Abs(light);
-                double tint = .68 - .33 * edge + highlight + .05 * (.5 - py / height);
-                double shade = Math.Max(0, -light) * edge * .17 + Math.Max(0, d + 1) * .16;
+                // Let more of the refracted desktop through while keeping the rim bright.
+                double tint = .52 - .24 * edge + highlight + .04 * (.5 - py / height);
+                double shade = Math.Max(0, -light) * edge * .10 + Math.Max(0, d + 1) * .09;
                 map[y * width + x] = new Sample {
                     Index = SampleIndex(x - nx * bend, y - ny * bend),
                     RaisedIndex = SampleIndex(x - nx * (bend + bevel * .5 * edge), y - ny * (bend + bevel * .5 * edge)),
                     Tint = (byte)(255 * Math.Min(1, tint)),
                     Shade = (byte)(255 * shade),
+                    Diffusion = d <= -2.5 ? (byte)(120 * (1 - edge)) : (byte)0,
                     Coverage = (byte)(255 * Math.Min(1, .5 - d))
                 };
             }
@@ -77,8 +79,7 @@ namespace LanDesktop.Controller
             return sy * width + sx;
         }
 
-        // Four neighboring texels soften the background, with stronger definition
-        // at the refracted edge. Packed integer math keeps this pass local and cheap.
+        // Packed integer math keeps the lens filter local and cheap.
         private static int Blend(int a, int b, int weight)
         {
             int inverse = 256 - weight;
@@ -93,7 +94,7 @@ namespace LanDesktop.Controller
         {
             if (frame == null || display.IsEmpty)
             {
-                for (int i = 0; i < source.Length; i++) source[i] = 0xc5e7e2;
+                for (int i = 0; i < source.Length; i++) source[i] = 0xd8d8d8;
                 return;
             }
             double sx = (double)frame.Width / display.Width, sy = (double)frame.Height / display.Height;
@@ -128,7 +129,7 @@ namespace LanDesktop.Controller
             try
             {
                 int wash = tint.ToArgb();
-                int lift = (int)(34 * hover), indent = (int)(28 * press);
+                int lift = (int)(28 * hover), indent = (int)(28 * press);
                 int bend = (int)(196 * hover * (1 - press));
                 for (int i = 0; i < map.Length; i++)
                 {
@@ -138,10 +139,19 @@ namespace LanDesktop.Controller
                     int blur = Blend(Blend(source[j - 1], source[j + 1], 128),
                         Blend(source[j - width], source[j + width], 128), 128);
                     int refracted = Blend(source[j], blur, 168);
+                    // Soften fine strokes behind the label without blurring the rim.
+                    // Only interior samples have two pixels of clearance on all sides.
+                    if (tap.Diffusion != 0)
+                    {
+                        int a = 2 * width - 2, b = 2 * width + 2;
+                        int diagonals = Blend(Blend(source[j - a], source[j + a], 128),
+                            Blend(source[j - b], source[j + b], 128), 128);
+                        refracted = Blend(refracted, diagonals, tap.Diffusion);
+                    }
                     if (bend != 0 && tap.RaisedIndex != j)
                         refracted = Blend(refracted, source[tap.RaisedIndex], bend);
                     int color = Blend(refracted, wash, Math.Min(256, tap.Tint + lift));
-                    output[i] = (tap.Coverage << 24) | Blend(color, 0x0b474c, tap.Shade + indent);
+                    output[i] = (tap.Coverage << 24) | Blend(color, 0x303030, tap.Shade + indent);
                 }
                 Marshal.Copy(output, 0, data.Scan0, output.Length);
             }

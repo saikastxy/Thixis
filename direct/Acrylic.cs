@@ -15,19 +15,20 @@ namespace LanDesktop.Direct
     internal static class Thixis
     {
         // Read the application preference once so every window in a session
-        // uses the same colors, including the cached acrylic backdrop.
+        // uses the same colors, including the cached panel background.
         public static readonly bool Dark = UseDarkTheme();
-        public static readonly Color Canvas = Dark ? Color.FromArgb(15, 23, 26) : Color.White;
-        public static readonly Color Card = Dark ? Color.FromArgb(25, 37, 41) : Color.White;
-        public static readonly Color Input = Dark ? Color.FromArgb(16, 28, 32) : Color.White;
-        public static readonly Color Selection = Dark ? Color.FromArgb(30, 69, 70) : Color.FromArgb(222, 247, 241);
-        public static readonly Color Ink = Dark ? Color.FromArgb(232, 245, 244) : Art.Ink;
-        public static readonly Color Muted = Dark ? Color.FromArgb(169, 193, 193) : Color.FromArgb(76, 104, 106);
-        public static readonly Color Blue = Dark ? Color.FromArgb(100, 227, 212) : Color.FromArgb(0, 114, 111);
-        public static readonly Color Lake = Dark ? Color.FromArgb(49, 207, 191) : Color.FromArgb(0, 166, 157);
-        public static readonly Color Line = Dark ? Color.FromArgb(68, 96, 99) : Color.FromArgb(192, 217, 215);
-        public static readonly Color Alert = Dark ? Color.FromArgb(255, 156, 165) : Color.FromArgb(180, 43, 55);
-        public static readonly Color Ready = Dark ? Color.FromArgb(111, 226, 183) : Color.FromArgb(0, 122, 97);
+        public static readonly Color Canvas = Art.Gray(Dark ? 23 : 250);
+        public static readonly Color Card = Dark ? Art.Gray(34) : Color.White;
+        public static readonly Color Input = Dark ? Art.Gray(24) : Color.White;
+        public static readonly Color Selection = Art.Gray(Dark ? 60 : 234);
+        public static readonly Color Ink = Dark ? Art.Gray(242) : Art.Ink;
+        public static readonly Color Muted = Art.Gray(Dark ? 184 : 98);
+        public static readonly Color Accent = Art.Gray(Dark ? 213 : 66);
+        public static readonly Color Focus = Art.Gray(Dark ? 164 : 110);
+        public static readonly Color Line = Art.Gray(Dark ? 80 : 211);
+        public static readonly Color Alert = Dark ? Color.White : Color.Black;
+        public static readonly Color Teal = Dark ? Art.DarkTeal : Art.LightTeal;
+        public static readonly Color Ready = Teal;
         public static readonly Icon AppIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
 
         private static bool UseDarkTheme()
@@ -79,8 +80,8 @@ namespace LanDesktop.Direct
             LinkLabel link = control as LinkLabel;
             if (link != null)
             {
-                link.LinkBehavior = LinkBehavior.HoverUnderline;
-                link.LinkColor = link.VisitedLinkColor = Blue;
+                link.LinkBehavior = LinkBehavior.AlwaysUnderline;
+                link.LinkColor = link.VisitedLinkColor = Accent;
                 link.ActiveLinkColor = Ink;
                 link.DisabledLinkColor = Muted;
             }
@@ -92,7 +93,7 @@ namespace LanDesktop.Direct
                 if (input != null && input.BorderStyle != BorderStyle.None)
                 {
                     input.BorderStyle = BorderStyle.FixedSingle;
-                    if (input.ReadOnly) input.BackColor = Dark ? Card : Color.FromArgb(245, 251, 250);
+                    if (input.ReadOnly) input.BackColor = Dark ? Card : Art.Gray(247);
                 }
             }
             foreach (Control child in control.Controls) Style(child);
@@ -108,9 +109,26 @@ namespace LanDesktop.Direct
                     new ColumnStyle(width < 0 ? SizeType.Absolute : SizeType.Percent, Math.Abs(width)));
             return result;
         }
+
+        // Only decorate space left over after laying out the labels and controls.
+        public static void DotMatrix(Graphics g, float left, float right, float centerY, int rows, float scale)
+        {
+            if (scale <= 0 || right - left < 5 * 12 * scale || SystemInformation.HighContrast) return;
+            float step = 12 * scale, diameter = 2 * scale;
+            int columns = (int)((right - left) / step);
+            float x0 = (left + right - (columns - 1) * step - diameter) / 2;
+            float y0 = centerY - ((rows - 1) * step + diameter) / 2;
+            var previous = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var dot = new SolidBrush(Art.Gray(Dark ? 73 : 206)))
+                for (int y = 0; y < rows; y++)
+                    for (int x = 0; x < columns; x++)
+                        g.FillEllipse(dot, x0 + x * step, y0 + y * step, diameter, diameter);
+            g.SmoothingMode = previous;
+        }
     }
 
-    internal class AcrylicWindow : Form
+    internal class AcrylicWindow : ThixisWindow
     {
         private Bitmap backdrop;
         private Rectangle panelBounds;
@@ -126,11 +144,7 @@ namespace LanDesktop.Direct
             ForeColor = Thixis.Ink;
         }
 
-        protected override void OnHandleCreated(EventArgs e)
-        {
-            base.OnHandleCreated(e);
-            Thixis.StyleTitleBar(Handle);
-        }
+        protected override string HeaderRole { get { return Brand == null ? null : Brand.Role; } }
 
         protected TableLayoutPanel MainLayout(string role, Label status)
         {
@@ -164,7 +178,7 @@ namespace LanDesktop.Direct
             layout.Controls.Add(status, 0, 2);
             layout.Paint += delegate(object sender, PaintEventArgs e) {
                 float s = e.Graphics.DpiX / 96f;
-                Art.Icon(e.Graphics, Glyph.Info, 30 * s, layout.Height - 37 * s, 18 * s, Thixis.Blue);
+                Art.Icon(e.Graphics, Glyph.Info, 30 * s, layout.Height - 37 * s, 18 * s, Thixis.Muted);
             };
             Controls.Add(layout);
             return mainCard;
@@ -181,39 +195,27 @@ namespace LanDesktop.Direct
         {
             if (ClientSize.Width < 1 || ClientSize.Height < 1) return;
             float s = e.Graphics.DpiX / 96f;
-            Rectangle panel = mainCard == null ? Rectangle.Inflate(ClientRectangle, -(int)(7 * s), -(int)(7 * s)) :
+            Rectangle panel = mainCard == null ? Rectangle.Inflate(BodyBounds, -(int)(7 * s), -(int)(7 * s)) :
                 mainCard.Bounds;
+            if (mainCard != null && mainCard.Parent != null) panel.Offset(mainCard.Parent.Location);
             if (backdrop == null || backdrop.Size != ClientSize || panel != panelBounds)
             {
                 if (backdrop != null) backdrop.Dispose();
                 panelBounds = panel;
-                backdrop = Acrylic(ClientSize, panel, s, mainCard != null);
+                backdrop = PanelBackground(ClientSize, panel, s);
             }
             e.Graphics.DrawImageUnscaled(backdrop, 0, 0);
         }
 
-        // Composite the panel once so transparent child controls can
-        // reuse its shadow without repeatedly painting every layer.
-        private static Bitmap Acrylic(Size size, Rectangle panel, float s, bool main)
+        // Transparent children reuse the same flat panel and hairline border.
+        private static Bitmap PanelBackground(Size size, Rectangle panel, float s)
         {
             Bitmap result = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppPArgb);
             using (var g = Graphics.FromImage(result))
             {
                 g.Clear(Thixis.Canvas);
                 g.SmoothingMode = SmoothingMode.AntiAlias;
-                float radius = (main ? 22 : 14) * s;
-                int spread = main ? 18 : 7;
-                Color shade = Thixis.Dark ? Color.Black : Color.FromArgb(22, 70, 69);
-                Color rim = Thixis.Dark ? Color.FromArgb(47, 68, 72) : Color.FromArgb(226, 238, 237);
-                for (int i = spread; i >= 0; i--)
-                {
-                    float d = i * s;
-                    var shadow = RectangleF.Inflate(panel, d, d);
-                    shadow.Offset(0, (main ? 5 : 2) * s);
-                    int alpha = 1 + (int)(4 * Math.Pow(1 - (double)i / spread, 2));
-                    Art.Tile(g, shadow, radius + d, Color.FromArgb(alpha, shade), Color.Transparent, 0);
-                }
-                Art.Tile(g, panel, radius, Thixis.Card, rim, s);
+                Art.Tile(g, panel, 8 * s, Thixis.Card, Thixis.Line, s);
             }
             return result;
         }
@@ -228,7 +230,7 @@ namespace LanDesktop.Direct
     internal sealed class BrandHeader : Control
     {
         public string Role;
-        private Color tone = Thixis.Blue;
+        private Color tone = Thixis.Accent;
         public BrandHeader()
         {
             SetStyle(ControlStyles.SupportsTransparentBackColor | ControlStyles.ResizeRedraw, true);
@@ -252,29 +254,31 @@ namespace LanDesktop.Direct
             float s = g.DpiX / 96f;
             float cy = Height / 2f;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            Art.Mark(g, 6 * s, cy - 20 * s, 40 * s, Thixis.Ink);
-            var flags = TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine;
+            Art.Mark(g, 6 * s, cy - 20 * s, 40 * s, Thixis.Ink, Thixis.Teal);
+            var flags = TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine |
+                TextFormatFlags.NoPrefix;
+            int w = TextRenderer.MeasureText(g, Text, Font, Size.Empty, flags).Width;
+            float left = Width - w - 25 * s;
             using (var face = new Font("Segoe UI", 23, FontStyle.Bold))
             using (var role = new Font(Font.FontFamily, 11, FontStyle.Bold))
-            using (var pen = new Pen(Color.FromArgb(100, Thixis.Blue), s))
+            using (var pen = new Pen(Thixis.Line, s))
             {
                 int x = (int)(60 * s);
                 TextRenderer.DrawText(g, "Thixis", face, new Rectangle(x, 0, Width, Height), Thixis.Ink, flags);
                 x += TextRenderer.MeasureText(g, "Thixis", face, Size.Empty, flags).Width + (int)(18 * s);
                 g.DrawLine(pen, x, cy - 10 * s, x, cy + 10 * s);
-                TextRenderer.DrawText(g, Role, role, new Rectangle(x + (int)(17 * s), 0, Width, Height), Thixis.Muted, flags);
+                x += (int)(17 * s);
+                int roleWidth = TextRenderer.MeasureText(g, Role, role, Size.Empty, flags).Width;
+                int available = Math.Max(0, (int)(left - 14 * s) - x);
+                TextRenderer.DrawText(g, Role, role, new Rectangle(x, 0, available, Height),
+                    Thixis.Muted, flags | TextFormatFlags.EndEllipsis);
+                Thixis.DotMatrix(g, x + roleWidth + 20 * s, left - 20 * s, cy, 5, s);
             }
-            int w = TextRenderer.MeasureText(g, Text, Font, Size.Empty, flags).Width;
-            float left = Width - w - 47 * s;
-            Art.Tile(g, new RectangleF(left, cy - 16 * s, w + 43 * s, 32 * s), 16 * s,
-                Color.FromArgb(17, tone), Color.FromArgb(30, tone), s);
+            if (String.IsNullOrEmpty(Text)) return;
             using (var dot = new SolidBrush(tone))
-            using (var glow = new SolidBrush(Color.FromArgb(28, tone)))
-            {
-                g.FillEllipse(glow, left + 10 * s, cy - 7 * s, 14 * s, 14 * s);
-                g.FillEllipse(dot, left + 13 * s, cy - 4 * s, 8 * s, 8 * s);
-            }
-            TextRenderer.DrawText(g, Text, Font, new Rectangle((int)(left + 29 * s), 0, w + 4, Height), tone, flags);
+                g.FillEllipse(dot, left, cy - 3.5f * s, 7 * s, 7 * s);
+            TextRenderer.DrawText(g, Text, Font, new Rectangle((int)(left + 16 * s), 0, w + 4, Height),
+                tone == Thixis.Ready ? Thixis.Ink : tone, flags);
         }
     }
 }

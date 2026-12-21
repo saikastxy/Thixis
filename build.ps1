@@ -29,7 +29,7 @@ $agentExe = Join-Path $out 'LanDesktopAgent.exe'
 $testDir = Join-Path $out 'checks'
 New-Item -ItemType Directory -Path $testDir -Force | Out-Null
 $art = Join-Path $root 'direct\ThixisArt.cs'
-$theme = @($art, (Join-Path $root 'direct\Acrylic.cs'), (Join-Path $root 'direct\AcrylicControls.cs'))
+$theme = @($art, (Join-Path $root 'direct\ThixisWindow.cs'), (Join-Path $root 'direct\Acrylic.cs'), (Join-Path $root 'direct\AcrylicControls.cs'))
 $iconMaker = Join-Path $testDir 'ThixisIcon.exe'
 $icon = Join-Path $testDir 'Thixis.ico'
 Invoke-Compiler ($common + @('/target:exe', '/r:System.Drawing.dll', "/out:$iconMaker", $art, (Join-Path $root 'packaging\ThixisIcon.cs')))
@@ -50,6 +50,7 @@ $desktopPipe = $packets + @((Join-Path $root 'controller\DesktopPipe.cs'))
 $agentSources = @($connection, $bridge, (Join-Path $root 'controller\DesktopMcp.cs')) + $desktopPipe
 $direct = Join-Path $root 'direct'
 $protocol = Join-Path $direct 'DesktopProtocol.cs'
+$hostPerformance = @((Join-Path $direct 'HostPerformance.cs'), (Join-Path $direct 'GpuPerformance.cs'), (Join-Path $direct 'GpuAdapter.cs'))
 $transfer = Join-Path $direct 'FileTransfer.cs'
 $agentTransfer = Join-Path $direct 'AgentFileTransfer.cs'
 $transferWindow = Join-Path $direct 'FileTransferWindow.cs'
@@ -57,15 +58,18 @@ $overwriteDialog = Join-Path $direct 'AgentOverwriteDialog.cs'
 $controlCode = Join-Path $direct 'ControlCode.cs'
 $discovery = Join-Path $direct 'LanDiscovery.cs'
 $desktopSources = $theme + @('/r:System.Numerics.dll', $connection, $protocol, $controlCode, $discovery, $transfer, $agentTransfer, $transferWindow,
-    $overwriteDialog, (Join-Path $direct 'ClipboardWindow.cs'), (Join-Path $direct 'TerminalPairingDialog.cs'))
+    $overwriteDialog, (Join-Path $direct 'DesktopAttachment.cs'), (Join-Path $direct 'ClipboardWindow.cs'), (Join-Path $direct 'TerminalPairingDialog.cs'))
 $projectShared = @((Join-Path $direct 'ProjectProtocol.cs'), (Join-Path $direct 'ProjectWindow.cs'))
-$projectHost = @((Join-Path $direct 'ProjectFiles.cs'), (Join-Path $direct 'ProjectSession.cs'),
+$projectHost = @('/r:System.IO.Compression.dll', (Join-Path $direct 'ProjectArchive.cs'),
+    (Join-Path $direct 'ProjectFiles.cs'), (Join-Path $direct 'ProjectSession.cs'),
     (Join-Path $direct 'ProjectServer.cs'), (Join-Path $direct 'ProjectSharing.cs'), (Join-Path $direct 'HostProjectWindow.cs'))
-$projectClient = @((Join-Path $direct 'ProjectClient.cs'), (Join-Path $direct 'ControllerProjectWindow.cs'))
+$projectClient = @((Join-Path $direct 'SessionInfo.cs'), (Join-Path $direct 'ProjectClient.cs'), (Join-Path $direct 'ControllerProjectWindow.cs'))
 $viewerSources = $desktopPipe + $projectShared + $projectClient + @((Join-Path $direct 'DesktopAgentActions.cs'), (Join-Path $direct 'DesktopViewer.cs'), (Join-Path $direct 'ViewerSurface.cs'),
+    (Join-Path $direct 'PerformanceWindow.cs'),
     (Join-Path $direct 'GlassLens.cs'), (Join-Path $direct 'GlassToolbar.cs'),
-    (Join-Path $direct 'SshTerminal.cs'), (Join-Path $direct 'TerminalLauncher.cs'), (Join-Path $direct 'DesktopJpegDecoder.cs'))
-$hostSources = $packets + $projectShared + $projectHost + @('/r:System.ServiceProcess.dll', (Join-Path $direct 'DesktopHost.cs'), (Join-Path $direct 'HostShare.cs'),
+    (Join-Path $direct 'SshTerminal.cs'), (Join-Path $direct 'SshAgentSession.cs'),
+    (Join-Path $direct 'AgentWorkspace.cs'), (Join-Path $direct 'TerminalLauncher.cs'), (Join-Path $direct 'DesktopJpegDecoder.cs'))
+$hostSources = $packets + $projectShared + $projectHost + $hostPerformance + @('/r:System.ServiceProcess.dll', (Join-Path $direct 'DesktopHost.cs'), (Join-Path $direct 'HostShare.cs'),
     (Join-Path $direct 'HostDesktop.cs'), (Join-Path $direct 'HostTerminalSetup.cs'), (Join-Path $direct 'HostTerminalWindow.cs'))
 Invoke-Compiler ($common + $gui + @("/out:$client", (Join-Path $root 'controller\Controller.cs')) + $desktopSources + $viewerSources)
 Invoke-Compiler ($common + $gui + @('/platform:x64', '/r:System.Security.dll', "/out:$hostExe", (Join-Path $root 'packaging\HostLauncher.cs')) + $desktopSources + $hostSources)
@@ -95,15 +99,21 @@ Invoke-Compiler ($common + @('/target:exe', '/main:DiscoveryTests', "/out:$disco
     (Join-Path $direct 'tests\DiscoveryTests.cs')))
 & $discoveryTests
 if ($LASTEXITCODE -ne 0) { throw 'LAN discovery checks failed.' }
+$performanceTests = Join-Path $testDir 'HostPerformanceTests.exe'
+Invoke-Compiler ($common + @('/platform:x64', '/target:exe', '/r:System.Drawing.dll', "/out:$performanceTests",
+    $protocol, (Join-Path $direct 'tests\HostPerformanceTests.cs')) + $hostPerformance)
+& $performanceTests
+if ($LASTEXITCODE -ne 0) { throw 'Host performance checks failed.' }
 $shareTests = Join-Path $testDir 'HostShareTests.exe'
 Invoke-Compiler ($common + @('/target:exe', '/main:HostShareTests', '/r:System.Numerics.dll', '/r:System.Drawing.dll',
-    "/out:$shareTests", $protocol, $controlCode, $transfer, $agentTransfer, (Join-Path $direct 'HostShare.cs'), (Join-Path $direct 'tests\HostShareTests.cs')))
-& $shareTests
+    "/out:$shareTests", $protocol, $controlCode, $transfer, $agentTransfer, (Join-Path $direct 'HostShare.cs'), (Join-Path $direct 'tests\HostShareTests.cs')) + $hostPerformance)
+& $shareTests --tcp
 if ($LASTEXITCODE -ne 0) { throw 'Host share checks failed.' }
 $viewerTests = Join-Path $testDir 'ViewerTests.exe'
 Invoke-Compiler ($common + @('/target:exe', '/main:ViewerTests', '/r:System.Drawing.dll', '/r:System.Windows.Forms.dll',
     '/r:System.Numerics.dll', "/out:$viewerTests", $connection, $protocol, $controlCode, $transfer, $agentTransfer, $transferWindow,
-    $overwriteDialog, (Join-Path $direct 'TerminalPairingDialog.cs'), (Join-Path $direct 'tests\ViewerTests.cs')) + $theme + $viewerSources)
+    $overwriteDialog, (Join-Path $direct 'DesktopAttachment.cs'), (Join-Path $direct 'ClipboardWindow.cs'),
+    (Join-Path $direct 'TerminalPairingDialog.cs'), (Join-Path $direct 'tests\ViewerTests.cs')) + $theme + $viewerSources)
 & $viewerTests
 if ($LASTEXITCODE -ne 0) { throw 'Direct desktop viewer checks failed.' }
 $desktopMcpTests = Join-Path $testDir 'DesktopMcpTests.exe'
@@ -120,8 +130,9 @@ $projectTests = Join-Path $testDir 'ProjectTests.exe'
 Invoke-Compiler ($mcpChecks + @('/main:ProjectTests',
     '/r:System.Drawing.dll', '/r:System.Windows.Forms.dll', '/r:System.Numerics.dll', "/out:$projectTests",
     $protocol, $controlCode, $transfer, $agentTransfer, $mcpClient, (Join-Path $direct 'HostShare.cs'),
-    (Join-Path $direct 'tests\HostShareTests.cs'), (Join-Path $direct 'tests\ProjectTests.cs')) +
-    $theme + $desktopPipe + $projectShared + $projectClient + $projectHost)
+    (Join-Path $direct 'tests\HostShareTests.cs'), (Join-Path $direct 'tests\ProtocolTests.cs'),
+    (Join-Path $direct 'tests\ProjectTests.cs')) +
+    $theme + $desktopPipe + $projectShared + $projectClient + $projectHost + $hostPerformance)
 & $projectTests $mcpAgent
 if ($LASTEXITCODE -ne 0) { throw 'Project sandbox checks failed.' }
 $qualityTests = Join-Path $testDir 'CaptureQualityTests.exe'
@@ -152,7 +163,8 @@ if ($LASTEXITCODE -ne 0) { throw 'Agent bridge checks failed.' }
 & (Join-Path $root 'terminal\build.ps1') -OutputDirectory $out -GoExecutable $GoExecutable
 
 $deliveryFiles = @('README.md', 'CHANGELOG.md', 'GUIDE.md', 'LICENSE', 'security/ControllerFirewall.ps1',
-    'assets/concepts/thixis.jpg', 'assets/concepts/shared-desktop.jpg', 'assets/concepts/shared-project.jpg',
+    'assets/concepts/thixis.svg', 'assets/concepts/shared-desktop.svg', 'assets/concepts/shared-project.svg',
+    'assets/ui/controller-light.png', 'assets/ui/host-dark.png',
     'agent/server.py', 'agent/workspace.py', 'agent/README.md', 'agent/CONNECT.md', 'agent/TERMINAL.md',
     'agent/HOST-CODEX.md', 'third-party/libjpeg-turbo/UPSTREAM.md',
     'third-party/libjpeg-turbo/LICENSE.md', 'third-party/libjpeg-turbo/README.ijg')

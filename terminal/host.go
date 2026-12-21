@@ -19,27 +19,58 @@ type terminalSize struct{ cols, rows uint16 }
 
 type terminalRunner func(ssh.Channel, terminalSize, <-chan terminalSize, <-chan struct{}) (uint32, error)
 
-type failedLogin struct {
-	ip string
-	at time.Time
+const maxTerminalConnections = 8
+
+// Each accepted connection gets its own authentication exchange.
+type terminalAcceptor interface {
+	accept(net.Conn) (*ssh.ServerConn, <-chan ssh.NewChannel, <-chan *ssh.Request, error)
 }
 
-func allowHandshake(recent *[]failedLogin, ip string, now time.Time) bool {
-	entries := *recent
-	for len(entries) > 0 && now.Sub(entries[0].at) >= time.Minute {
-		entries = entries[1:]
-	}
-	*recent = entries
+type loginAttempt struct {
+	ip       string
+	failedAt time.Time // zero until authentication finishes
+}
+
+type handshakeLimiter struct {
+	mu       sync.Mutex
+	attempts map[*loginAttempt]struct{}
+}
+
+// Reserve an attempt before reading from the peer, so parallel handshakes
+// cannot all spend the last remaining attempt in the same time window.
+func (l *handshakeLimiter) begin(ip string, now time.Time) *loginAttempt {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	count := 0
-	for _, failure := range entries {
-		if failure.ip == ip {
+	for attempt := range l.attempts {
+		if !attempt.failedAt.IsZero() && now.Sub(attempt.failedAt) >= time.Minute {
+			delete(l.attempts, attempt)
+		} else if attempt.ip == ip {
 			count++
 		}
 	}
-	return count < 5 && len(entries) < 30
+	if count >= 5 || len(l.attempts) >= 30 {
+		return nil
+	}
+	if l.attempts == nil {
+		l.attempts = make(map[*loginAttempt]struct{})
+	}
+	attempt := &loginAttempt{ip: ip}
+	l.attempts[attempt] = struct{}{}
+	return attempt
 }
 
-func runHost(bind string, gui bool) error {
+func (l *handshakeLimiter) finish(attempt *loginAttempt, success bool, now time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if success {
+		delete(l.attempts, attempt)
+	} else {
+		attempt.failedAt = now
+	}
+}
+
+func runHost(bind string, gui bool, desktopPeer net.IP) error {
 	var local net.IP
 	var err error
 	if bind == "" {
@@ -82,10 +113,12 @@ func runHost(bind string, gui bool) error {
 	}()
 	fmt.Printf("终端已开启　%s\n", local)
 	fmt.Println("控制端输入此地址和相同配对码即可连接。关闭此窗口或按 Ctrl+C 可结束共享。")
-	return listenForTerminals(ctx, listener, pairing, func(peer net.IP) bool { return directPeer(local, peer) }, runPTY)
+	return listenForTerminals(ctx, listener, pairing, func(peer net.IP) bool {
+		return (desktopPeer == nil || desktopPeer.Equal(peer)) && directPeer(local, peer)
+	}, runPTY)
 }
 
-func listenForTerminals(ctx context.Context, listener net.Listener, pairing *terminalPairing,
+func listenForTerminals(ctx context.Context, listener net.Listener, pairing terminalAcceptor,
 	onLAN func(net.IP) bool, run terminalRunner) error {
 	ctx, cancel := context.WithCancel(ctx)
 	stopListener := context.AfterFunc(ctx, func() { listener.Close() })
@@ -95,8 +128,27 @@ func listenForTerminals(ctx context.Context, listener net.Listener, pairing *ter
 		stopListener()
 		pending.Wait()
 	}()
-	slot := make(chan struct{}, 1)
-	var failures []failedLogin
+	timeout := 10 * time.Second
+	if custom, ok := pairing.(interface{ handshakeTimeout() time.Duration }); ok {
+		timeout = custom.handshakeTimeout()
+	}
+	slots := make(chan struct{}, maxTerminalConnections)
+	var limiter handshakeLimiter
+	var statusMu sync.Mutex
+	active := 0
+	report := func(peer net.IP, connected bool) {
+		// Serialize count changes with their display, including simultaneous exits.
+		statusMu.Lock()
+		defer statusMu.Unlock()
+		if connected {
+			active++
+			fmt.Printf("终端已连接　%s\n", peer)
+		} else {
+			active--
+			fmt.Printf("终端已断开　%s\n", peer)
+		}
+		fmt.Printf("终端连接数　%d\n", active)
+	}
 	for {
 		raw, err := listener.Accept()
 		if err != nil {
@@ -107,7 +159,7 @@ func listenForTerminals(ctx context.Context, listener net.Listener, pairing *ter
 		}
 		peer := raw.RemoteAddr().(*net.TCPAddr).IP
 		select {
-		case slot <- struct{}{}:
+		case slots <- struct{}{}:
 		default:
 			raw.Close()
 			continue
@@ -115,28 +167,32 @@ func listenForTerminals(ctx context.Context, listener net.Listener, pairing *ter
 		pending.Add(1)
 		go func() {
 			defer pending.Done()
-			defer func() { <-slot }()
+			defer func() { <-slots }()
 			defer raw.Close()
-			if !onLAN(peer) || !allowHandshake(&failures, peer.String(), time.Now()) {
+			if !onLAN(peer) {
 				return
 			}
 			stopConnection := context.AfterFunc(ctx, func() { raw.Close() })
 			defer stopConnection()
-			if err := raw.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+			if err := raw.SetDeadline(time.Now().Add(timeout)); err != nil {
+				return
+			}
+			attempt := limiter.begin(peer.String(), time.Now())
+			if attempt == nil {
 				return
 			}
 			conn, channels, requests, err := pairing.accept(raw)
+			limiter.finish(attempt, err == nil, time.Now())
 			if err != nil {
-				failures = append(failures, failedLogin{peer.String(), time.Now()})
 				return
 			}
 			defer conn.Close()
 			if ctx.Err() != nil || !onLAN(peer) || raw.SetDeadline(time.Time{}) != nil {
 				return
 			}
-			fmt.Printf("终端已连接　%s\n", peer)
+			report(peer, true)
+			defer report(peer, false)
 			serveConnected(conn, channels, requests, func() bool { return onLAN(peer) }, run)
-			fmt.Println("等待终端连接。")
 		}()
 	}
 }
@@ -243,6 +299,17 @@ func handleTerminal(channel ssh.Channel, requests <-chan *ssh.Request, gone <-ch
 				return errors.New("控制端已关闭终端")
 			}
 			switch req.Type {
+			case "exec":
+				// The authenticated connection may open one command OR one PTY.
+				var request struct{ Command string }
+				if size.cols != 0 || len(req.Payload) > 32772 || ssh.Unmarshal(req.Payload, &request) != nil || !validCommand(request.Command) {
+					req.Reply(false, nil)
+					continue
+				}
+				if err := req.Reply(true, nil); err != nil {
+					return err
+				}
+				return serveCommand(channel, requests, gone, request.Command)
 			case "pty-req":
 				next, valid := readPTYRequest(req.Payload)
 				accept := valid && size.cols == 0

@@ -14,7 +14,7 @@ namespace LanDesktop.Controller
 {
     internal sealed class ControllerForm : AcrylicWindow
     {
-        private static readonly Color Ink = Thixis.Ink, Muted = Thixis.Muted, Accent = Thixis.Blue;
+        private static readonly Color Ink = Thixis.Ink, Muted = Thixis.Muted, Accent = Thixis.Accent;
         private readonly Label manualHint = MakeLabel("在被控端的「共享网络」中查看本机地址。", 9.5f, Muted, false);
         private readonly ListWell listing = new ListWell();
         private readonly TextBox address = new TextBox();
@@ -146,7 +146,7 @@ namespace LanDesktop.Controller
             {
                 var selected = devices.SelectedItem as DiscoveredHost;
                 string initial = FromList ? (selected == null ? null : selected.Address) : address.Text;
-                new ControllerProjectWindow(initial).Show(this);
+                AgentWorkspace.Open(this, new ControllerProjectWindow(initial));
             };
             helpRow.Controls.Add(projects);
             LinkLabel agent = new LinkLabel();
@@ -162,20 +162,20 @@ namespace LanDesktop.Controller
                 errors.Clear();
                 uint target;
                 if (!TryReadTarget(out target)) return;
-                using (SshTerminal dialog = new SshTerminal(Ipv4.Format(target))) dialog.ShowDialog(this);
+                new SshTerminal(Ipv4.Format(target)).Show(this);
             };
             helpRow.Controls.Add(ssh);
             card.Controls.Add(helpRow, 0, 7);
 
             connect.Click += delegate { Connect(); };
             Button terminal = new AcrylicButton("远程终端", Glyph.Terminal);
-            details.SetToolTip(terminal, "输入被控端的地址与终端配对码，在本机打开它的终端。");
+            details.SetToolTip(terminal, "连接交互终端，或将多台设备的终端添加到 Agent 协作窗口。");
             terminal.Click += delegate
             {
                 DiscoveredHost selected = devices.SelectedItem as DiscoveredHost;
                 string initial = FromList ? (selected == null ? null : selected.Address) : address.Text;
                 if (TerminalLauncher.Open(this, initial))
-                    Report("正在本机终端窗口连接被控端。", false);
+                    Report("正在连接被控端终端。", false);
             };
             var actions = Thixis.Row(44, 27, 29);
             Button clipboard = new AcrylicButton("远程剪贴板", Glyph.Clipboard);
@@ -226,7 +226,7 @@ namespace LanDesktop.Controller
             listing.Visible = FromList;
             emptyList.Visible = false;
             addressField.Visible = manualHint.Visible = !FromList;
-            if (manual) Brand.State("手动连接", Thixis.Blue);
+            if (manual) Brand.State("手动连接", Accent);
             targetLabel.Text = FromList ? (direct ? "局域网设备" : "可登录独立桌面的电脑") : "被控端 IPv4 地址";
             switchEntry.Text = manual ? "返回设备列表" : "手动输入 IP";
             refreshDevices.Visible = FromList;
@@ -379,7 +379,7 @@ namespace LanDesktop.Controller
                     g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
                     using (var wash = new SolidBrush(Thixis.Selection))
                         g.FillEllipse(wash, x - 20 * s, y - 20 * s, 40 * s, 40 * s);
-                    Art.Icon(g, Glyph.Desktop, x - 13 * s, y - 12 * s, 26 * s, Thixis.Blue);
+                    Art.Icon(g, Glyph.Desktop, x - 13 * s, y - 12 * s, 26 * s, Accent);
                 }
                 int top = roomy ? (int)(y + 21 * s) : 0;
                 TextRenderer.DrawText(g, Text, Font, new Rectangle(0, top, Width, Height - top), Muted,
@@ -399,16 +399,16 @@ namespace LanDesktop.Controller
             using (var background = new SolidBrush(Thixis.Input)) g.FillRectangle(background, r);
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
             if (selected)
-                Art.Tile(g, Rectangle.Inflate(r, -1, -1), 8 * s, Thixis.Selection, Thixis.Line, s);
+                Art.Tile(g, Rectangle.Inflate(r, -1, -1), 4 * s, Thixis.Selection, Thixis.Line, s);
             float y = r.Top + r.Height / 2f;
-            Art.Icon(g, Glyph.Desktop, 12 * s, y - 10 * s, 20 * s, Thixis.Blue);
+            Art.Icon(g, Glyph.Desktop, 12 * s, y - 10 * s, 20 * s, Accent);
             var flags = TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis |
                 TextFormatFlags.NoPrefix;
             TextRenderer.DrawText(g, host.Name, Font, new Rectangle((int)(40 * s), r.Top,
                 Math.Max(1, r.Width - (int)(230 * s)), r.Height), Ink, flags);
             TextRenderer.DrawText(g, host.Address, Font, new Rectangle(r.Width - (int)(185 * s), r.Top,
                 (int)(140 * s), r.Height), Muted, flags | TextFormatFlags.Right);
-            if (selected) Art.Icon(g, Glyph.Check, r.Right - 31 * s, y - 10 * s, 20 * s, Thixis.Blue);
+            if (selected) Art.Icon(g, Glyph.Check, r.Right - 31 * s, y - 10 * s, 20 * s, Thixis.Teal);
             if (devices.Focused) e.DrawFocusRectangle();
         }
 
@@ -512,8 +512,21 @@ namespace LanDesktop.Controller
 
         private void OpenClipboard(string target)
         {
-            if (clipboardWindow != null) { clipboardWindow.Activate(); return; }
-            clipboardWindow = new ClipboardWindow(false, target);
+            target = (target ?? "").Trim();
+            if (clipboardWindow != null)
+            {
+                if (target.Length == 0 || !clipboardWindow.IsIdle)
+                {
+                    clipboardWindow.Activate();
+                    if (target.Length != 0 && clipboardWindow.Target != target)
+                        MessageBox.Show(clipboardWindow, "剪贴板仍在连接 " + clipboardWindow.Target +
+                            "。切换设备前请先停止当前同步。", "远程剪贴板");
+                    return;
+                }
+                clipboardWindow.Close();
+            }
+            var viewer = DesktopViewer.FindTrusted(target);
+            clipboardWindow = new ClipboardWindow(false, target, viewer == null ? null : viewer.ClipboardService);
             clipboardWindow.FormClosed += delegate { clipboardWindow = null; };
             clipboardWindow.Show(this);
         }

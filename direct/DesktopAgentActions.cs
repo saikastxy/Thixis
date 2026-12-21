@@ -91,17 +91,39 @@ namespace LanDesktop.Controller
             }
             else
             {
-                CheckFields(args, "local_path", "remote_path", "summary");
+                CheckFields(args, "local_path", "remote_path", "summary", "verify_sha256", "expected_sha256");
+                object verify;
+                if (args.TryGetValue("verify_sha256", out verify) && !(verify is bool))
+                    throw new ArgumentException("verify_sha256 必须是布尔值。");
                 id = files.StartAgentFile(name == "desktop_upload_file", StringField(args, "local_path"),
-                    StringField(args, "remote_path"), args.ContainsKey("summary") ? StringField(args, "summary") : "");
+                    StringField(args, "remote_path"), args.ContainsKey("summary") ? StringField(args, "summary") : "",
+                    Object.Equals(verify, true), args.ContainsKey("expected_sha256") ? StringField(args, "expected_sha256") : null);
             }
             object status = files.AgentStatus(id, 2000);
             return new { structuredContent = status, content = new[] {
                 new { type = "text", text = new JavaScriptSerializer().Serialize(status) } } };
         }
 
+        internal static object Picture(DesktopFrame frame, string state, string notice)
+        {
+            return new { structuredContent = new { status = state, width = frame.Width, height = frame.Height },
+                content = new object[] {
+                    new { type = "image", mimeType = "image/jpeg", data = Convert.ToBase64String(frame.Jpeg) },
+                    new { type = "text", text = notice + frame.Width + " × " + frame.Height + " 像素" }
+                } };
+        }
+
+        internal static object ClickTimeout(bool sent)
+        {
+            string message = sent ? "未观察到变化。请核对画面，未重复点击。" :
+                "超时前未确认输入已发出。请核对画面，未重复点击。";
+            return new { structuredContent = new { status = sent ? "unchanged" : "unconfirmed" },
+                content = new[] { new { type = "text", text = message } } };
+        }
+
         public static object Run(string name, Dictionary<string, object> arguments, string address,
-            DesktopFrame frame, ViewerInputQueue inputs, FileTransfer files = null)
+            DesktopFrame frame, ViewerInputQueue inputs, FileTransfer files = null,
+            Func<DesktopInput[], int, object> observeClick = null)
         {
             if (arguments == null) throw new ArgumentException("工具参数必须是对象。");
             if (name == "desktop_info")
@@ -118,18 +140,29 @@ namespace LanDesktop.Controller
             {
                 case "desktop_screenshot":
                     CheckFields(arguments);
-                    return new { content = new object[] {
-                        new { type = "image", mimeType = "image/jpeg", data = Convert.ToBase64String(frame.Jpeg) },
-                        new { type = "text", text = frame.Width + " × " + frame.Height + " 像素" }
-                    } };
+                    return Picture(frame, "screenshot", "");
                 case "desktop_click":
-                    CheckFields(arguments, "x", "y", "button");
+                    CheckFields(arguments, "x", "y", "button", "wait_for_change", "timeout_ms", "frame_width", "frame_height");
+                    object wait;
+                    if (arguments.TryGetValue("wait_for_change", out wait) && !(wait is bool))
+                        throw new ArgumentException("wait_for_change 必须是布尔值。");
+                    int timeout = arguments.ContainsKey("timeout_ms") ? Integer(arguments, "timeout_ms") : 2000;
+                    if (timeout < 100 || timeout > 5000) throw new ArgumentException("timeout_ms 范围为 100 至 5000。");
+                    if ((arguments.ContainsKey("frame_width") || arguments.ContainsKey("frame_height")) &&
+                        (Integer(arguments, "frame_width") != frame.Width || Integer(arguments, "frame_height") != frame.Height))
+                        return Picture(frame, "resized", "画面尺寸已变，未点击。请按新画面重新定位。");
                     point = Position(arguments, frame);
                     int button = Button(arguments);
-                    inputs.EnqueueAgent(new[] {
+                    var click = new[] {
                         new DesktopInput(InputKind.ButtonDown, point.X, point.Y, button),
                         new DesktopInput(InputKind.ButtonUp, point.X, point.Y, button)
-                    });
+                    };
+                    if (Object.Equals(wait, true))
+                    {
+                        if (observeClick == null) throw new InvalidOperationException("当前会话不支持观察画面。");
+                        return observeClick(click, timeout);
+                    }
+                    inputs.EnqueueAgent(click);
                     break;
                 case "desktop_move":
                     CheckFields(arguments, "x", "y");

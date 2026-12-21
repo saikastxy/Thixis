@@ -82,7 +82,8 @@ internal static class ProtocolTests
             new DesktopInput(InputKind.Move, 65535, 0), new DesktopInput(InputKind.ButtonDown, 255, 65535, 1),
             new DesktopInput(InputKind.ButtonUp, 31768, 65534, 3), new DesktopInput(InputKind.Wheel, 37, 29, -120),
             new DesktopInput(InputKind.KeyDown, value: 254), new DesktopInput(InputKind.KeyUp, value: 1),
-            new DesktopInput(InputKind.ReleaseAll), new DesktopInput(InputKind.Viewport, 1280, 720) })
+            new DesktopInput(InputKind.ReleaseAll), new DesktopInput(InputKind.Viewport, 1280, 720),
+            new DesktopInput(InputKind.RequestPerformance, 1), new DesktopInput(InputKind.RequestPerformance, 65535) })
         {
             using (MemoryStream wire = new MemoryStream())
             {
@@ -96,12 +97,146 @@ internal static class ProtocolTests
         foreach (DesktopInput message in new[] { new DesktopInput((InputKind)255), new DesktopInput(InputKind.Move, -1),
             new DesktopInput(InputKind.KeyDown, value: 255), new DesktopInput(InputKind.ReleaseAll, value: 4),
             new DesktopInput(InputKind.Wheel, value: 65537), new DesktopInput(InputKind.ButtonDown, value: 4),
+            new DesktopInput(InputKind.RequestPerformance, 0), new DesktopInput(InputKind.RequestPerformance, 65536),
+            new DesktopInput(InputKind.RequestPerformance, 1, 1), new DesktopInput(InputKind.RequestPerformance, 1, 0, 1),
             new DesktopInput(InputKind.Viewport, 0, 720),
             new DesktopInput(InputKind.Viewport, 1920, DesktopProtocol.MaxDimension + 1) })
             Expect<InvalidDataException>(() => DesktopProtocol.WriteInput(Stream.Null, message), "invalid input");
         Expect<InvalidDataException>(() => DesktopProtocol.ReadInput(new MemoryStream(new byte[7])), "unknown input");
         Expect<EndOfStreamException>(() => DesktopProtocol.ReadInput(new MemoryStream(new byte[6])), "truncated input");
         Expect<InvalidDataException>(() => DesktopProtocol.ReadDecision(new MemoryStream(new byte[1])), "invalid decision");
+    }
+
+    private static DesktopPointer ReadPointer(Stream wire, DesktopPointer previous)
+    {
+        Check(DesktopProtocol.ReadTag(wire) == DesktopProtocol.PointerUpdate, "pointer tag");
+        return DesktopProtocol.ReadPointer(wire, previous);
+    }
+
+    private static void CheckPointers()
+    {
+        var shape = new PointerShape(2, 1, 1, 0, new byte[] { 3, 9, 21, 42, 255, 255, 255, 0 });
+        var first = new DesktopPointer(65534, 0, 65535, 1, shape);
+        var moved = new DesktopPointer(0, 0, 65535, 1, shape);
+        var hidden = new DesktopPointer(0, 0, 65535, 1, null);
+        Check(moved.Matches(new DesktopPointer(0, 0, 65535, 1, shape)) && !moved.Matches(first) &&
+            !moved.Matches(hidden) && !moved.Matches(new DesktopPointer(0, 0, 640, 480, shape)),
+            "skip identical samples but report movement, hiding and resizing");
+        using (var wire = new MemoryStream())
+        {
+            DesktopProtocol.WritePointer(wire, first, null);
+            byte[] full = wire.ToArray();
+            DesktopProtocol.WritePointer(wire, moved, first);
+            Check(wire.Length == full.Length + 10, "movement sends only native coordinates and dimensions");
+            DesktopProtocol.WritePointer(wire, hidden, moved);
+            DesktopProtocol.WritePointer(wire, moved, hidden);
+            wire.Position = 0;
+            DesktopPointer received = ReadPointer(wire, null);
+            Check(received.ScreenWidth == 65535 && received.ScreenHeight == 1 && received.X == 65534 &&
+                received.Y == 0 && received.Shape.Width == 2 && received.Shape.Height == 1 &&
+                received.Shape.HotX == 1 && received.Shape.HotY == 0 &&
+                System.Linq.Enumerable.SequenceEqual(received.Shape.Pixels, shape.Pixels),
+                "native edge, hotspot, alpha and XOR pixels survive transmission");
+            DesktopPointer next = ReadPointer(wire, received);
+            Check(next.X == 0 && next.Shape == received.Shape, "movement reuses the last decoded shape");
+            DesktopPointer cleared = ReadPointer(wire, next);
+            Check(cleared.Shape == null && ReadPointer(wire, cleared).Shape != null && wire.Position == wire.Length,
+                "hiding clears the shape and showing restores it");
+            wire.Position = full.Length;
+            Expect<InvalidDataException>(() => ReadPointer(wire, null), "movement before first shape");
+            wire.Position = full.Length;
+            Expect<InvalidDataException>(() => ReadPointer(wire, cleared), "movement after hiding");
+            Expect<EndOfStreamException>(() => ReadPointer(new MemoryStream(full, 0, full.Length - 1), null),
+                "truncated pointer pixels");
+            // Corrupt the flag, X, screen height, shape width and hotspot independently.
+            foreach (int offset in new[] { 1, 3, 9, 10, 15 })
+            {
+                byte[] packet = (byte[])full.Clone();
+                packet[offset] = (byte)(offset == 9 ? 0 : 255);
+                Expect<InvalidDataException>(() => ReadPointer(new MemoryStream(packet), null), "pointer header " + offset);
+            }
+        }
+        Expect<InvalidDataException>(() => DesktopProtocol.WritePointer(Stream.Null,
+            new DesktopPointer(1, 0, 1, 1, shape), null), "out-of-screen pointer");
+        Expect<InvalidDataException>(() => DesktopProtocol.WritePointer(Stream.Null,
+            new DesktopPointer(0, 0, 1, 1, new PointerShape(1, 1, 0, 0, new byte[3])), null), "short BGRA buffer");
+    }
+
+    private static void CheckPerformance()
+    {
+        var sample = new PerformanceSample {
+            RequestId = 1, CpuPercent = 100, TotalMemory = 32L << 30, AvailableMemory = 7L << 30,
+            TotalDisk = 4L << 40, FreeDisk = 1L << 40, ReceiveBytesPerSecond = 5000000000,
+            SendBytesPerSecond = 0, UptimeSeconds = 1234567
+        };
+        using (var wire = new MemoryStream())
+        {
+            DesktopProtocol.WritePerformance(wire, sample);
+            byte[] full = wire.ToArray();
+            Check(full.Length == 61 && full[2] == 1 && full[7] == 8 && full[60] == 0, "base packet and byte order");
+            DesktopProtocol.WritePerformance(wire, new PerformanceSample { RequestId = 65535 });
+            wire.Position = 0;
+            Check(DesktopProtocol.ReadTag(wire) == DesktopProtocol.PerformanceUpdate, "performance tag");
+            PerformanceSample read = DesktopProtocol.ReadPerformance(wire);
+            Check(read.RequestId == sample.RequestId && read.CpuPercent == sample.CpuPercent &&
+                read.TotalMemory == sample.TotalMemory && read.AvailableMemory == sample.AvailableMemory &&
+                read.TotalDisk == sample.TotalDisk && read.FreeDisk == sample.FreeDisk &&
+                read.ReceiveBytesPerSecond == sample.ReceiveBytesPerSecond && read.SendBytesPerSecond == 0 &&
+                read.UptimeSeconds == sample.UptimeSeconds && read.Gpus.Length == 0, "64-bit performance counters and idle link");
+            Check(DesktopProtocol.ReadTag(wire) == DesktopProtocol.PerformanceUpdate, "next sample boundary");
+            read = DesktopProtocol.ReadPerformance(wire);
+            Check(read.RequestId == 65535 && read.CpuPercent == -1 && read.TotalMemory == -1 &&
+                read.AvailableMemory == -1 && read.TotalDisk == -1 && read.FreeDisk == -1 &&
+                read.ReceiveBytesPerSecond == -1 && read.SendBytesPerSecond == -1 && read.UptimeSeconds == -1 &&
+                wire.Position == wire.Length, "unavailable counters stay distinct from zero");
+            Expect<EndOfStreamException>(() => DesktopProtocol.ReadPerformance(new MemoryStream(full, 1, full.Length - 2)),
+                "truncated sample");
+            // Zero ID, invalid CPU, free capacity above total, negative rates and uptime.
+            foreach (int offset in new[] { 2, 3, 12, 28, 36, 44, 52 })
+            {
+                byte[] packet = (byte[])full.Clone();
+                packet[offset] ^= (byte)(offset < 36 ? 1 : 128);
+                Expect<InvalidDataException>(() => DesktopProtocol.ReadPerformance(new MemoryStream(packet, 1, packet.Length - 1)),
+                    "invalid performance field " + offset);
+            }
+        }
+        Expect<InvalidDataException>(() => DesktopProtocol.WritePerformance(Stream.Null,
+            new PerformanceSample { RequestId = 1, TotalMemory = 1024 }), "partially missing capacity");
+    }
+
+    private static void CheckGpus()
+    {
+        var first = new GpuSample { Name = "GPU A", Percent = 100, DedicatedUsed = 9L << 30, DedicatedTotal = 8L << 30 };
+        var second = new GpuSample { Name = new string('显', 64), DedicatedTotal = 0, SharedUsed = 5L << 30 };
+        var sample = new PerformanceSample { RequestId = 1, Gpus = new[] { first, second } };
+        using (var wire = new MemoryStream())
+        {
+            DesktopProtocol.WritePerformance(wire, sample);
+            byte[] full = wire.ToArray();
+            DesktopProtocol.WriteTag(wire, DesktopProtocol.PointerUpdate);
+            wire.Position = 1;
+            GpuSample[] gpus = DesktopProtocol.ReadPerformance(wire).Gpus;
+            Check(gpus.Length == 2 && gpus[0].Name == first.Name && gpus[0].Percent == 100 &&
+                gpus[0].DedicatedUsed == first.DedicatedUsed && gpus[0].DedicatedTotal == first.DedicatedTotal &&
+                gpus[0].SharedUsed == -1, "GPU counters can exceed the reported capacity");
+            Check(gpus[1].Name == second.Name && gpus[1].Percent == -1 && gpus[1].DedicatedUsed == -1 &&
+                gpus[1].DedicatedTotal == 0 && gpus[1].SharedUsed == second.SharedUsed &&
+                DesktopProtocol.ReadTag(wire) == DesktopProtocol.PointerUpdate, "integrated GPU and next packet boundary");
+            Expect<EndOfStreamException>(() => DesktopProtocol.ReadPerformance(new MemoryStream(full, 1, full.Length - 2)),
+                "truncated GPU name");
+            // Corrupt count, name length, load, signed counters and UTF-8 independently.
+            foreach (int offset in new[] { 60, 61, 62, 63, 71, 79, 87 })
+            {
+                byte[] packet = (byte[])full.Clone();
+                packet[offset] = 254;
+                Expect<InvalidDataException>(() => DesktopProtocol.ReadPerformance(new MemoryStream(packet, 1, packet.Length - 1)),
+                    "invalid GPU field " + offset);
+            }
+        }
+        foreach (string name in new[] { null, "", second.Name + "A", "GPU\nA", "GPU\u202eA", "\ud800" })
+            Check(!DesktopProtocol.ValidGpuName(name), "invalid GPU name");
+        sample.Gpus = new GpuSample[PerformanceSample.MaxGpus + 1];
+        Expect<InvalidDataException>(() => DesktopProtocol.WritePerformance(Stream.Null, sample), "GPU count limit");
     }
 
     private static void Configure(TcpClient socket)
@@ -234,6 +369,9 @@ internal static class ProtocolTests
         {
             string code = DesktopProtocol.PairingCode(certificate);
             Check(DesktopProtocol.SupportsFileTransfer(certificate), "new host advertises file transfers");
+            Check(DesktopProtocol.SupportsPointer(certificate), "new host advertises independent pointer updates");
+            Check(DesktopProtocol.SupportsPerformance(certificate), "new host advertises performance samples");
+            Check(DesktopProtocol.SessionHost(certificate) == Environment.MachineName, "authenticated v2 host name");
             Check(DesktopProtocol.SupportsAgentFiles(certificate), "agent file capability is separate from manual offers");
             Check(DesktopProtocol.SupportsTerminalShortcut(certificate), "new host advertises the viewer terminal shortcut");
             using (RSA key = new RSACng(2048))
@@ -242,7 +380,9 @@ internal static class ProtocolTests
                     HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
                 using (X509Certificate2 original = legacy.CreateSelfSigned(
                     DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(1)))
-                    Check(!DesktopProtocol.SupportsFileTransfer(original) && !DesktopProtocol.SupportsViewport(original) &&
+                    Check(DesktopProtocol.SessionHost(original) == null && !DesktopProtocol.SupportsPointer(original) &&
+                        !DesktopProtocol.SupportsPerformance(original) &&
+                        !DesktopProtocol.SupportsFileTransfer(original) && !DesktopProtocol.SupportsViewport(original) &&
                         !DesktopProtocol.SupportsTerminalShortcut(original) && !DesktopProtocol.SupportsAgentFiles(original),
                         "older hosts use the desktop-only stream");
             }
@@ -301,6 +441,9 @@ internal static class ProtocolTests
         testTcp = Array.IndexOf(args, "--tcp") >= 0;
         byte[] jpeg = Jpeg();
         CheckPackets(jpeg);
+        CheckPointers();
+        CheckPerformance();
+        CheckGpus();
         CheckPairing(jpeg);
         Console.WriteLine("Passed {0} direct desktop protocol checks.", count);
     }

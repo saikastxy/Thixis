@@ -4,12 +4,11 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"net"
-	"strings"
 	"sync"
 	"time"
 
@@ -18,12 +17,17 @@ import (
 
 const (
 	clipboardPort    = 45835
-	clipboardChannel = "landesk-clipboard-v1"
-	clipboardCancel  = "landesk-clipboard-cancel-v1"
-	clipboardVersion = "SSH-2.0-LanDesktop-Clipboard-1"
+	clipboardChannel = "landesk-clipboard-v2"
+	clipboardVersion = "SSH-2.0-LanDesktop-Clipboard-2"
 )
 
-type clipboardConfirmation func(context.Context, net.IP, string) bool
+// A desktop activation supplies both a fresh key and (on the host) the
+// authenticated controller's IP. A standalone host requires local consent.
+type clipboardAuth struct {
+	key     []byte
+	peer    net.IP
+	confirm func(context.Context, net.IP) bool
+}
 
 type clipboardLink struct {
 	io.ReadWriter
@@ -38,34 +42,16 @@ func (l *clipboardLink) Close() error {
 	return err
 }
 
-func clipboardFingerprint(id []byte) string {
-	// The SSH exchange hash covers both proposals, the server key and the
-	// ephemeral key exchange. Compare the same 96 bits on both computers.
-	hash := sha256.Sum256(append([]byte("LanDesktop clipboard pairing v1\x00"), id...))
-	var groups []string
-	for i := 0; i < 12; i += 2 {
-		groups = append(groups, fmt.Sprintf("%X", hash[i:i+2]))
-	}
-	return strings.Join(groups, "-")
-}
-
-func openClipboardPair(host bool, address string, confirm clipboardConfirmation) (*clipboardLink, error) {
-	return openClipboardPairContext(context.Background(), host, address, confirm)
-}
-
-func openClipboardPairContext(ctx context.Context, host bool, address string, confirm clipboardConfirmation) (*clipboardLink, error) {
+func openClipboardPairContext(ctx context.Context, host bool, address string, auth clipboardAuth) (*clipboardLink, error) {
 	ip := net.ParseIP(address)
 	var raw net.Conn
 	var err error
 	if host {
-		if address == "" {
-			ip, err = chooseLocal()
-			if err != nil {
-				return nil, err
-			}
-		}
 		if _, err = lanInterface(ip); err != nil {
 			return nil, err
+		}
+		if auth.key != nil && !directPeer(ip, auth.peer) {
+			return nil, errors.New("桌面控制端不在所选网卡的直连局域网内。")
 		}
 		listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: ip, Port: clipboardPort})
 		if err != nil {
@@ -78,7 +64,13 @@ func openClipboardPairContext(ctx context.Context, host bool, address string, co
 			return nil, err
 		}
 		fmt.Printf("等待剪贴板连接：%s\n", listener.Addr())
-		raw, err = listener.Accept()
+		for {
+			raw, err = listener.Accept()
+			if err != nil || auth.key == nil || auth.peer.Equal(raw.RemoteAddr().(*net.TCPAddr).IP) {
+				break
+			}
+			raw.Close() // Unrelated devices cannot consume the desktop activation.
+		}
 		listener.Close() // Only one connection can use this activation.
 		if err != nil {
 			if ctx.Err() != nil {
@@ -105,13 +97,35 @@ func openClipboardPairContext(ctx context.Context, host bool, address string, co
 	}
 	local := raw.LocalAddr().(*net.TCPAddr).IP
 	peer := raw.RemoteAddr().(*net.TCPAddr).IP
-	return pairClipboardSocket(ctx, raw, host, confirm, time.Minute, func() bool { return directPeer(local, peer) })
+	return pairClipboardSocket(ctx, raw, host, auth, time.Minute, func() bool { return directPeer(local, peer) })
 }
 
-func clipboardSSH(raw net.Conn, host bool) (ssh.Conn, <-chan ssh.NewChannel, <-chan *ssh.Request, error) {
+func clipboardSSH(raw net.Conn, host bool, secret []byte) (ssh.Conn, <-chan ssh.NewChannel, <-chan *ssh.Request, error) {
 	cfg := ssh.Config{
 		KeyExchanges: []string{ssh.KeyExchangeCurve25519},
 		Ciphers:      []string{ssh.CipherAES256GCM},
+	}
+	if secret != nil {
+		// Only reuse the authenticated transport. The sole channel below
+		// carries clipboard frames and never accepts shell or exec requests.
+		if host {
+			pairing, err := newTerminalPairing(secret)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			server, err := pairing.serverConfig(raw)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			server.Config, server.ServerVersion = cfg, clipboardVersion
+			return ssh.NewServerConn(raw, server)
+		}
+		client, err := pairedClientConfig(raw, secret)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		client.Config, client.ClientVersion = cfg, clipboardVersion
+		return ssh.NewClientConn(raw, raw.RemoteAddr().String(), client)
 	}
 	if host {
 		_, private, err := ed25519.GenerateKey(rand.Reader)
@@ -131,16 +145,12 @@ func clipboardSSH(raw net.Conn, host bool) (ssh.Conn, <-chan ssh.NewChannel, <-c
 			},
 		}
 		server.AddHostKey(key)
-		conn, channels, requests, err := ssh.NewServerConn(raw, server)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		return conn, channels, requests, nil
+		return ssh.NewServerConn(raw, server)
 	}
 	client := &ssh.ClientConfig{Config: cfg, User: clipboardChannel, ClientVersion: clipboardVersion,
 		HostKeyAlgorithms: []string{ssh.KeyAlgoED25519},
-		// Host identity is authenticated by comparing the live exchange hash
-		// below, before either end can open a data channel.
+		// Standalone mode relies on a trusted LAN and the chosen address.
+		// Its ephemeral host key encrypts traffic but is not a pinned identity.
 		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
 			if key.Type() != ssh.KeyAlgoED25519 {
 				return errors.New("无效的剪贴板主机密钥。")
@@ -148,127 +158,109 @@ func clipboardSSH(raw net.Conn, host bool) (ssh.Conn, <-chan ssh.NewChannel, <-c
 			return nil
 		},
 	}
-	conn, channels, requests, err := ssh.NewClientConn(raw, raw.RemoteAddr().String(), client)
-	if err == nil && string(conn.ServerVersion()) != clipboardVersion {
-		conn.Close()
-		return nil, nil, nil, errors.New("对方未运行局域网远程剪贴板。")
+	return ssh.NewClientConn(raw, raw.RemoteAddr().String(), client)
+}
+
+func validClipboardKey(secret []byte) bool {
+	if len(secret) != base64.StdEncoding.EncodedLen(32) {
+		return false
 	}
-	return conn, channels, requests, err
+	var decoded [33]byte
+	defer clear(decoded[:])
+	n, err := base64.StdEncoding.Strict().Decode(decoded[:], secret)
+	return err == nil && n == 32
 }
 
-type clipboardStream struct {
-	channel  ssh.Channel
-	requests <-chan *ssh.Request
-	err      error
+func acceptClipboard(ctx context.Context, channels <-chan ssh.NewChannel, peer net.IP,
+	auth clipboardAuth, onLAN func() bool) (ssh.Channel, <-chan *ssh.Request, error) {
+	var request ssh.NewChannel
+	select {
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
+	case request = <-channels:
+		if request == nil {
+			return nil, nil, errors.New("对方已结束剪贴板连接。")
+		}
+	}
+	if request.ChannelType() != clipboardChannel || len(request.ExtraData()) != 0 {
+		request.Reject(ssh.Prohibited, "only a clipboard channel is allowed")
+		return nil, nil, errors.New("对方请求的通道不是剪贴板。")
+	}
+	if auth.key == nil {
+		decision := make(chan bool, 1)
+		go func() { decision <- auth.confirm(ctx, peer) }()
+		approved := false
+		select {
+		case <-ctx.Done():
+		case approved = <-decision:
+		case <-channels:
+			return nil, nil, errors.New("对方已断开或请求了额外的通道。")
+		}
+		if !approved || ctx.Err() != nil {
+			request.Reject(ssh.Prohibited, "clipboard request declined")
+			return nil, nil, errors.New("本机已拒绝或确认超时。")
+		}
+	}
+	if !onLAN() || ctx.Err() != nil {
+		return nil, nil, errors.New("剪贴板连接已失效。")
+	}
+	return request.Accept()
 }
 
-func cancelClipboardPair(raw net.Conn, conn ssh.Conn, reason byte) {
-	// Wait briefly for the peer to see the reason before closing the TCP
-	// stream. A simultaneous cancellation or a disconnected peer is bounded.
-	raw.SetDeadline(time.Now().Add(time.Second))
-	conn.SendRequest(clipboardCancel, true, []byte{reason})
-}
-
-func pairClipboardSocket(ctx context.Context, raw net.Conn, host bool, confirm clipboardConfirmation,
+func pairClipboardSocket(ctx context.Context, raw net.Conn, host bool, auth clipboardAuth,
 	timeout time.Duration, onLAN func() bool) (link *clipboardLink, err error) {
 	defer func() {
 		if link == nil {
 			raw.Close()
 		}
 	}()
-	if !onLAN() {
+	peer := raw.RemoteAddr().(*net.TCPAddr).IP
+	if !onLAN() || host && auth.key != nil && !auth.peer.Equal(peer) {
 		return nil, errors.New("剪贴板仅允许所选网卡的直连局域网设备。")
+	}
+	if auth.key != nil && !validClipboardKey(auth.key) || host && auth.key == nil && auth.confirm == nil {
+		return nil, errors.New("缺少有效的剪贴板授权。")
 	}
 	interrupt := context.AfterFunc(ctx, func() { raw.Close() })
 	defer interrupt()
 	if err := raw.SetDeadline(time.Now().Add(8 * time.Second)); err != nil {
 		return nil, err
 	}
-	conn, channels, requests, err := clipboardSSH(raw, host)
+	conn, channels, requests, err := clipboardSSH(raw, host, auth.key)
+	clear(auth.key)
 	if err != nil {
-		return nil, fmt.Errorf("剪贴板握手失败，请在两端重新连接：%w", err)
+		return nil, errors.New("剪贴板验证失败，请确认两端使用相同版本与连接方式。")
 	}
-	peer := raw.RemoteAddr().(*net.TCPAddr).IP
-	if err = raw.SetDeadline(time.Now().Add(timeout + time.Second)); err != nil {
+	if string(conn.ServerVersion()) != clipboardVersion || string(conn.ClientVersion()) != clipboardVersion {
+		return nil, errors.New("剪贴板版本不匹配，请更新两端。")
+	}
+	go ssh.DiscardRequests(requests)
+	if err = raw.SetDeadline(time.Now().Add(timeout + 2*time.Second)); err != nil {
 		return nil, err
 	}
-	prompt, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	decision := make(chan bool, 1)
-	go func() { decision <- confirm(prompt, peer, clipboardFingerprint(conn.SessionID())) }()
-
-	var offered ssh.NewChannel
-	var stream clipboardStream
-	opened := make(chan clipboardStream, 1)
-	approved := false
-	for stream.channel == nil {
-		select {
-		case <-prompt.Done():
-			cancelClipboardPair(raw, conn, 1)
-			return nil, errors.New("剪贴板配对已取消或确认超时。")
-		case yes := <-decision:
-			if !yes || prompt.Err() != nil {
-				reason := byte(0)
-				if prompt.Err() != nil {
-					reason = 1
-				}
-				cancelClipboardPair(raw, conn, reason)
-				return nil, errors.New("本机已拒绝或取消剪贴板连接。")
-			}
-			approved = true
-			if !host {
-				// Opening the channel is the client's affirmative decision. SSH
-				// cannot send channel data until the server explicitly accepts.
-				go func() {
-					ch, reqs, err := conn.OpenChannel(clipboardChannel, nil)
-					opened <- clipboardStream{ch, reqs, err}
-				}()
-			}
-		case req, ok := <-requests:
-			if !ok {
-				return nil, errors.New("对方已结束剪贴板配对。")
-			}
-			if req.Type == clipboardCancel && len(req.Payload) == 1 && req.Payload[0] <= 1 {
-				req.Reply(true, nil)
-				if req.Payload[0] == 1 {
-					return nil, errors.New("对方已取消或确认超时。")
-				}
-				return nil, errors.New("对方已拒绝剪贴板连接。")
-			}
-			req.Reply(false, nil)
-		case ch, ok := <-channels:
-			if !ok {
-				return nil, errors.New("对方已结束剪贴板配对。")
-			}
-			if !host || offered != nil || ch.ChannelType() != clipboardChannel || len(ch.ExtraData()) != 0 {
-				ch.Reject(ssh.Prohibited, "only one clipboard channel is allowed")
-				return nil, errors.New("对方请求的通道不是独立剪贴板。请重新配对。")
-			}
-			offered = ch
-		case stream = <-opened:
-			if stream.err != nil {
-				return nil, fmt.Errorf("对方未接入剪贴板：%w", stream.err)
-			}
-		}
-		if host && approved && offered != nil {
-			if !onLAN() || prompt.Err() != nil {
-				return nil, errors.New("剪贴板配对已失效。")
-			}
-			stream.channel, stream.requests, err = offered.Accept()
-			if err != nil {
-				return nil, err
-			}
+	var stream ssh.Channel
+	var streamRequests <-chan *ssh.Request
+	if host {
+		wait, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		stream, streamRequests, err = acceptClipboard(wait, channels, peer, auth, onLAN)
+	} else {
+		stream, streamRequests, err = conn.OpenChannel(clipboardChannel, nil)
+		if err != nil {
+			return nil, errors.New("对方拒绝、已断开或剪贴板连接超时。")
 		}
 	}
-	if !onLAN() || prompt.Err() != nil {
-		return nil, errors.New("剪贴板配对已失效。")
+	if err != nil {
+		return nil, err
+	}
+	if !onLAN() || ctx.Err() != nil {
+		return nil, errors.New("剪贴板连接已失效。")
 	}
 	if err = raw.SetDeadline(time.Time{}); err != nil {
 		return nil, err
 	}
-	link = &clipboardLink{ReadWriter: stream.channel, Peer: peer, conn: conn}
-	go ssh.DiscardRequests(stream.requests)
-	go ssh.DiscardRequests(requests)
+	link = &clipboardLink{ReadWriter: stream, Peer: peer, conn: conn}
+	go ssh.DiscardRequests(streamRequests)
 	go func() {
 		for ch := range channels {
 			ch.Reject(ssh.Prohibited, "only one clipboard channel is allowed")

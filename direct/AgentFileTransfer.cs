@@ -71,12 +71,14 @@ namespace LanDesktop.Direct
         public readonly string Target, Summary;
         public readonly long ExistingBytes, NewBytes;
         public readonly DateTime Modified;
+        public readonly Guid Challenge = Guid.NewGuid();
+        public readonly bool OnViewer;
         private readonly AgentFileVersion original;
         private readonly Stopwatch elapsed = Stopwatch.StartNew();
         public const int TimeoutSeconds = 120;
         public int SecondsLeft { get { return Math.Max(0, TimeoutSeconds - (int)elapsed.Elapsed.TotalSeconds); } }
 
-        public OverwriteRequest(string target, long newBytes, string summary)
+        public OverwriteRequest(string target, long newBytes, string summary, bool onViewer = false)
         {
             original = AgentFileVersion.Read(target);
             Target = target;
@@ -84,6 +86,19 @@ namespace LanDesktop.Direct
             ExistingBytes = original.Length;
             Modified = original.Modified;
             NewBytes = newBytes;
+            OnViewer = onViewer;
+        }
+
+        // Metadata for the controller's prompt. Never open a local path supplied by the peer.
+        public OverwriteRequest(Guid challenge, string remote, long length, DateTime modified, long newBytes, string summary)
+        {
+            Challenge = challenge;
+            Target = remote;
+            ExistingBytes = length;
+            Modified = modified;
+            NewBytes = newBytes;
+            Summary = summary;
+            OnViewer = true;
         }
 
         public void CheckUnchanged()
@@ -100,16 +115,20 @@ namespace LanDesktop.Direct
         internal static readonly string HostAgentRoot = Environment.GetEnvironmentVariable("LANDESKTOP_AGENT_ROOT") ??
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "LanDesktop");
         public readonly bool AgentClient;
+        public readonly bool AgentV2;
+        private readonly bool trustedController;
+        private const string HashError = "SHA-256 校验失败，未保存新文件，原目标保持不变。";
         private readonly string agentRoot;
         private const int MaxPathBytes = 4096;
         private enum AgentFailure : byte { None, Busy, InvalidPath, Missing, NeedSummary, Denied, IO, Kept, Timeout, Changed }
         private const int MaxSummary = 500;
-        private OverwriteRequest overwrite;
+        private OverwriteRequest overwrite, remoteOverwrite;
         private Timer overwriteTimeout;
 
         public OverwriteRequest PendingOverwrite
         {
-            get { lock (gate) return destination == null ? overwrite : null; }
+            get { lock (gate) return remoteOverwrite ??
+                (destination == null && overwrite != null && !overwrite.OnViewer ? overwrite : null); }
         }
 
         private sealed class AgentJob
@@ -200,9 +219,24 @@ namespace LanDesktop.Direct
             return summary;
         }
 
-        public Guid StartAgentFile(bool sending, string local, string remote, string summary)
+        private static string Hex(byte[] digest)
+        {
+            return BitConverter.ToString(digest).Replace("-", "").ToLowerInvariant();
+        }
+
+        private static string CheckDigest(string value)
+        {
+            if (value.Length != 64 || !System.Text.RegularExpressions.Regex.IsMatch(value, @"\A[0-9a-fA-F]{64}\z"))
+                throw new ArgumentException("expected_sha256 必须是 64 位十六进制 SHA-256 摘要。");
+            return value.ToLowerInvariant();
+        }
+
+        public Guid StartAgentFile(bool sending, string local, string remote, string summary,
+            bool verify = false, string expected = null)
         {
             if (!AgentClient) throw new InvalidOperationException("对端不支持自动收发，请更新两端程序并重新连接。");
+            if (expected != null) { expected = CheckDigest(expected); verify = true; }
+            if (verify && !AgentV2) throw new InvalidOperationException("对端不支持 SHA-256 校验，请更新被控端后重新连接。");
             summary = CheckSummary(summary);
             remote = CheckPath(remote, false);
             local = CheckPath(local, true);
@@ -218,19 +252,20 @@ namespace LanDesktop.Direct
                 if (disposed) throw new InvalidOperationException("文件传输会话已结束。");
                 if (sending)
                 {
-                    BeginSend(local, Kind.AgentUpload, remotePath: remote, summary: summary);
+                    BeginSend(local, AgentV2 ? Kind.UploadV2 : Kind.AgentUpload, remotePath: remote,
+                        summary: summary, verify: verify, expected: expected);
                     upload = new AgentJob(outgoing, local, remote, true, summary);
                     return outgoing.WireId;
                 }
                 if (incoming != null || download != null) throw new InvalidOperationException("已有文件正在接收或等待接收。");
-                var request = new FileOffer(Path.GetFileName(remote), 0);
+                var request = new FileOffer(Path.GetFileName(remote), 0) { Verify = verify, Digest = expected };
                 download = new AgentJob(request, local, remote, false, summary);
-                Enqueue(Kind.AgentDownload, request, remote);
+                Enqueue(verify ? Kind.DownloadVerified : Kind.AgentDownload, request, remote);
                 return request.WireId;
             }
         }
 
-        private void ReceiveAgentFile(FileOffer offer, string target, string summary)
+        private void ReceiveAgentFile(FileOffer offer, string target, string summary, bool onViewer = false)
         {
             if (!File.Exists(target))
             {
@@ -239,7 +274,7 @@ namespace LanDesktop.Direct
             }
             CheckItem(target, false);
             if (summary.Length == 0) throw new ArgumentException(Reason(AgentFailure.NeedSummary));
-            var request = new OverwriteRequest(target, offer.Length, summary);
+            var request = new OverwriteRequest(target, offer.Length, summary, onViewer);
             incoming = offer;
             savePath = target;
             received = 0;
@@ -247,7 +282,40 @@ namespace LanDesktop.Direct
             overwriteTimeout = new Timer(delegate { ResolveOverwrite(request, false, true); }, null,
                 OverwriteRequest.TimeoutSeconds * 1000, Timeout.Infinite);
             if (AgentClient) download.Waiting = true;
+            else if (onViewer) Enqueue(Kind.ConfirmOnViewer, offer, prompt: request);
             else Enqueue(Kind.AgentConfirm, offer);
+        }
+
+        private static void WritePrompt(BinaryWriter writer, Record record)
+        {
+            writer.Write(record.Prompt.Challenge.ToByteArray());
+            if (record.Type != Kind.ConfirmOnViewer) return;
+            writer.Write(record.Prompt.ExistingBytes);
+            writer.Write(record.Prompt.Modified.ToFileTimeUtc());
+        }
+
+        private void ReadPrompt(BinaryReader reader, Kind kind, Guid id)
+        {
+            if (!trustedController || (kind == Kind.ConfirmOnViewer ? !AgentClient || !AgentV2 : agentRoot == null))
+                throw new InvalidDataException("此会话不允许控制端代为确认覆盖。");
+            Guid challenge = new Guid(Exact(reader, 16));
+            long bytes = kind == Kind.ConfirmOnViewer ? reader.ReadInt64() : 0;
+            long modified = kind == Kind.ConfirmOnViewer ? reader.ReadInt64() : 0;
+            lock (gate)
+            {
+                if (disposed) return;
+                if (kind == Kind.ConfirmOnViewer)
+                {
+                    if (upload == null || upload.File.WireId != id || upload.Waiting || accepted) return;
+                    if (bytes < 0 || upload.Summary.Length == 0) throw new InvalidDataException("无效的覆盖请求。");
+                    remoteOverwrite = new OverwriteRequest(challenge, upload.Remote, bytes,
+                        DateTime.FromFileTimeUtc(modified), upload.File.Length, upload.Summary);
+                    upload.Waiting = true;
+                    upload.Idle.Restart();
+                }
+                else if (overwrite != null && overwrite.OnViewer && incoming.WireId == id && overwrite.Challenge == challenge)
+                    ResolveOverwrite(overwrite, kind == Kind.ViewerReplace);
+            }
         }
 
         private void ClearOverwrite()
@@ -257,13 +325,20 @@ namespace LanDesktop.Direct
             overwrite = null;
         }
 
-        // This decision is only available to the destination's local window. Bind it to
-        // this request object, never a reusable path or an ID supplied by the peer.
+        // Bind the decision to this specific dialog and (for delegated uploads) challenge.
         public void ResolveOverwrite(OverwriteRequest request, bool replace, bool timeout = false)
         {
             lock (gate)
             {
-                if (disposed || request == null || request != overwrite || destination != null) return;
+                if (disposed || request == null) return;
+                if (request == remoteOverwrite)
+                {
+                    remoteOverwrite = null;
+                    Enqueue(replace && request.SecondsLeft > 0 ? Kind.ViewerReplace : Kind.ViewerKeep,
+                        upload.File, prompt: request);
+                    return;
+                }
+                if (request != overwrite || destination != null) return;
                 timeout = timeout || request.SecondsLeft == 0;
                 AgentFailure failure = timeout ? AgentFailure.Timeout : AgentFailure.Kept;
                 if (replace && !timeout)
@@ -342,6 +417,8 @@ namespace LanDesktop.Direct
                 return new { transfer_id = id.ToString("N"), status = job.Finished ? "saved" :
                         job.Waiting ? "awaiting_confirmation" : "in_progress",
                     direction = job.Upload ? "upload" : "download", local_path = job.Local, remote_path = job.Remote,
+                    confirmation_on = !job.Waiting ? null : job.Upload && !(trustedController && AgentV2) ? "host" : "controller",
+                    sha256 = job.Finished ? job.File.Digest : null, verified = job.Finished && job.File.Verify,
                     bytes = job.Bytes, total_bytes = !job.Upload && !job.Finished && incoming != job.File ?
                         (long?)null : job.File.Length };
             }
@@ -349,13 +426,15 @@ namespace LanDesktop.Direct
 
         private static void WriteAgentRecord(BinaryWriter writer, Record record)
         {
-            if (record.Type == Kind.AgentUpload || record.Type == Kind.AgentReady) writer.Write(record.File.Length);
-            if (record.Type == Kind.AgentUpload || record.Type == Kind.AgentDownload)
+            bool sending = record.Type == Kind.AgentUpload || record.Type == Kind.UploadV2;
+            if (record.Type == Kind.UploadV2) writer.Write(record.File.Verify);
+            if (sending || record.Type == Kind.AgentReady) writer.Write(record.File.Length);
+            if (sending || record.Type == Kind.AgentDownload || record.Type == Kind.DownloadVerified)
             {
                 byte[] path = Utf8.GetBytes(record.Path);
                 writer.Write((ushort)path.Length);
                 writer.Write(path);
-                if (record.Type == Kind.AgentUpload)
+                if (sending)
                 {
                     byte[] summary = Utf8.GetBytes(record.Summary);
                     writer.Write((ushort)summary.Length);
@@ -367,10 +446,12 @@ namespace LanDesktop.Direct
 
         private void ReadAgentRecord(BinaryReader reader, Kind kind, Guid id)
         {
-            bool request = kind == Kind.AgentUpload || kind == Kind.AgentDownload;
+            bool sending = kind == Kind.AgentUpload || kind == Kind.UploadV2;
+            bool request = sending || kind == Kind.AgentDownload || kind == Kind.DownloadVerified;
             if (request ? agentRoot == null : !AgentClient)
                 throw new InvalidDataException("此端不接受该自动传输消息。");
-            long length = kind == Kind.AgentUpload || kind == Kind.AgentReady ? reader.ReadInt64() : 0;
+            bool verify = kind == Kind.DownloadVerified || (kind == Kind.UploadV2 && reader.ReadBoolean());
+            long length = sending || kind == Kind.AgentReady ? reader.ReadInt64() : 0;
             if (length < 0) throw new InvalidDataException("文件长度无效。");
             string path = null, summary = "";
             if (request)
@@ -378,7 +459,7 @@ namespace LanDesktop.Direct
                 int size = reader.ReadUInt16();
                 if (size < 1 || size > MaxPathBytes) throw new InvalidDataException("文件路径长度无效。");
                 path = Utf8.GetString(Exact(reader, size));
-                if (kind == Kind.AgentUpload)
+                if (sending)
                 {
                     int bytes = reader.ReadUInt16();
                     if (bytes > MaxSummary * 4) throw new InvalidDataException("更新说明过长。");
@@ -390,7 +471,7 @@ namespace LanDesktop.Direct
             {
                 if (disposed) return;
                 if (control.Count >= 64) throw new InvalidDataException("文件传输消息过于频繁。");
-                if (request) HandleRequest(kind, id, length, path, summary);
+                if (request) HandleRequest(kind, id, length, path, summary, verify);
                 else if (kind == Kind.AgentConfirm)
                 {
                     if (upload != null && upload.File.WireId == id && !accepted && !upload.Waiting)
@@ -411,7 +492,8 @@ namespace LanDesktop.Direct
                     try
                     {
                         if (incoming != null) throw new IOException("已有文件正在接收或等待接收。");
-                        var offer = new FileOffer(download.File.Name, length, id);
+                        var offer = new FileOffer(download.File.Name, length, id)
+                            { Verify = download.File.Verify, Digest = download.File.Digest };
                         ReceiveAgentFile(offer, download.Local, download.Summary);
                         download.File = offer;
                     }
@@ -430,9 +512,9 @@ namespace LanDesktop.Direct
             return FileError(ex) || ex is ArgumentException || ex is InvalidDataException || ex is NotSupportedException;
         }
 
-        private void HandleRequest(Kind kind, Guid id, long length, string path, string summary)
+        private void HandleRequest(Kind kind, Guid id, long length, string path, string summary, bool verify)
         {
-            bool receiving = kind == Kind.AgentUpload;
+            bool receiving = kind == Kind.AgentUpload || kind == Kind.UploadV2;
             AgentFailure failure;
             try
             {
@@ -444,8 +526,9 @@ namespace LanDesktop.Direct
                     if (receiving && File.Exists(target) && summary.Length == 0) failure = AgentFailure.NeedSummary;
                     else
                     {
-                        if (receiving) ReceiveAgentFile(new FileOffer(Path.GetFileName(target), length, id), target, summary);
-                        else BeginSend(target, Kind.AgentReady, id);
+                        if (receiving) ReceiveAgentFile(new FileOffer(Path.GetFileName(target), length, id) { Verify = verify },
+                            target, summary, trustedController && kind == Kind.UploadV2);
+                        else BeginSend(target, Kind.AgentReady, id, verify: verify);
                         return;
                     }
                 }

@@ -23,11 +23,16 @@ func testHost(t *testing.T, run terminalRunner) (string, context.CancelFunc) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	ctx, stop := context.WithCancel(context.Background())
+	return testTerminalListener(t, ctx, stop, pairing, run), stop
+}
+
+func testTerminalListener(t *testing.T, ctx context.Context, stop context.CancelFunc, pairing terminalAcceptor, run terminalRunner) string {
+	t.Helper()
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, stop := context.WithCancel(context.Background())
 	ended := make(chan error, 1)
 	go func() {
 		ended <- listenForTerminals(ctx, listener, pairing, net.IP.IsLoopback, run)
@@ -43,7 +48,7 @@ func testHost(t *testing.T, run terminalRunner) (string, context.CancelFunc) {
 			t.Error("listener outlived stopped sharing")
 		}
 	})
-	return listener.Addr().String(), stop
+	return listener.Addr().String()
 }
 
 func testConnect(t *testing.T, address, code string) (*ssh.Client, error) {
@@ -98,8 +103,83 @@ func TestHostRequiresPairingCodeAndInteractivePTY(t *testing.T) {
 			t.Fatalf("unexpected result for %s: ok=%v err=%v", req, ok, err)
 		}
 	}
+	if _, err := testConnect(t, address, "wrong-code"); err != errPairing {
+		t.Fatalf("second controller must authenticate independently: %v", err)
+	}
+}
+
+func TestHostParallelTerminals(t *testing.T) {
+	stopped := make(chan uint16, maxTerminalConnections)
+	address, stop := testHost(t, func(ch ssh.Channel, size terminalSize, changes <-chan terminalSize, done <-chan struct{}) (uint32, error) {
+		<-done
+		stopped <- size.cols
+		return 0, nil
+	})
+	var clients []*ssh.Client
+	for i := 0; i < maxTerminalConnections; i++ {
+		client, err := testConnect(t, address, fixtureCode)
+		if err != nil {
+			t.Fatalf("connection %d: %v", i+1, err)
+		}
+		session, err := client.NewSession()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := session.RequestPty("xterm", 24, 80+i, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := session.Shell(); err != nil {
+			t.Fatal(err)
+		}
+		clients = append(clients, client)
+	}
 	if _, err := testConnect(t, address, fixtureCode); err == nil {
-		t.Fatal("a second controller entered an occupied terminal")
+		t.Fatal("host accepted more than eight connections")
+	}
+	clients[0].Close()
+	select {
+	case cols := <-stopped:
+		if cols != 80 {
+			t.Fatalf("wrong session disconnected: %d", cols)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("first session did not stop")
+	}
+	// An independent Agent command can finish while other PTYs remain open.
+	// Wait for the host to release the disconnected peer's slot.
+	var agent *ssh.Client
+	var err error
+	until := time.Now().Add(3 * time.Second)
+	for {
+		agent, err = testConnect(t, address, fixtureCode)
+		if err == nil {
+			break
+		}
+		if time.Now().After(until) {
+			t.Fatalf("unable to reuse released slot: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	command, err := agent.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	output, err := command.Output("echo thixis-agent")
+	if err != nil || strings.TrimSpace(string(output)) != "thixis-agent" {
+		t.Fatalf("concurrent agent command returned %q, %v", output, err)
+	}
+	select {
+	case cols := <-stopped:
+		t.Fatalf("another session was interrupted: %d", cols)
+	default:
+	}
+	stop()
+	for range clients[1:] {
+		select {
+		case <-stopped:
+		case <-time.After(3 * time.Second):
+			t.Fatal("terminal outlived host shutdown")
+		}
 	}
 }
 
@@ -227,17 +307,31 @@ func TestPairingPasswordInput(t *testing.T) {
 
 func TestHostHandshakeLimits(t *testing.T) {
 	now := time.Now()
-	var failures []failedLogin
-	for n := 0; n < 5; n++ {
-		failures = append(failures, failedLogin{"one", now})
+	var limiter handshakeLimiter
+	for n := 0; n < 4; n++ {
+		limiter.finish(limiter.begin("one", now), false, now)
 	}
-	if allowHandshake(&failures, "one", now) || !allowHandshake(&failures, "two", now) {
-		t.Fatal("wrong per-address limit")
+	pending := limiter.begin("one", now)
+	if pending == nil || limiter.begin("one", now) != nil {
+		t.Fatal("parallel handshakes did not reserve the last attempt")
+	}
+	limiter.finish(pending, true, now)
+	if retry := limiter.begin("one", now); retry == nil {
+		t.Fatal("success counted as a failure")
+	} else {
+		limiter.finish(retry, false, now)
+	}
+	if limiter.begin("one", now) != nil {
+		t.Fatal("per-address limit exceeded")
 	}
 	for n := 5; n < 30; n++ {
-		failures = append(failures, failedLogin{"two", now})
+		attempt := limiter.begin(fmt.Sprint(n), now)
+		if attempt == nil {
+			t.Fatalf("address %d unexpectedly blocked", n)
+		}
+		limiter.finish(attempt, false, now)
 	}
-	if allowHandshake(&failures, "three", now) || !allowHandshake(&failures, "one", now.Add(time.Minute)) {
+	if limiter.begin("three", now) != nil || limiter.begin("one", now.Add(time.Minute)) == nil {
 		t.Fatal("wrong global limit or window")
 	}
 }

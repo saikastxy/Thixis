@@ -45,6 +45,18 @@ namespace LanDesktop.Direct
         public FileTransfer Files;
         public IntPtr TransferWindowHandle { get { return IntPtr.Zero; } }
         public int Connected, Requests;
+        public string TerminalCode, ClipboardCode;
+        public MemoryStream Terminal, Clipboard;
+        public IDisposable StartAttachedService(HostShare source, uint local, uint remote, string code, bool clip)
+        {
+            if (clip)
+            {
+                ClipboardCode = code;
+                return Clipboard = new MemoryStream();
+            }
+            TerminalCode = code;
+            return Terminal = new MemoryStream();
+        }
         public void ShowRequest(HostShare source, string address) { Interlocked.Increment(ref Requests); }
         public void ShowConnected(HostShare source, string address) { Interlocked.Increment(ref Connected); }
         public void ShowFiles(HostShare source, FileTransfer files) { Files = files; FilesReady.Set(); }
@@ -63,15 +75,31 @@ namespace LanDesktop.Direct
     }
     internal sealed class DesktopCapture : IDisposable
     {
+        private bool clean;
+        private int sample;
+        private readonly PointerShape shape = new PointerShape(1, 1, 0, 0, new byte[] { 0, 0, 0, 255 });
+
+        public DesktopPointer SamplePointer(IntPtr transferWindow)
+        {
+            HostDesktop.RequireAvailable();
+            return new DesktopPointer(sample++ % 1920, 1, 1920, 1080, shape);
+        }
+
         public bool Capture(MemoryStream jpeg, Size viewport, out int width, out int height, IntPtr transferWindow,
-            bool slowLink)
+            bool slowLink, bool pointerLayer)
         {
             HostDesktop.RequireAvailable();
             width = viewport.IsEmpty ? 8 : Math.Min(8, viewport.Width);
             height = viewport.IsEmpty ? 8 : Math.Min(8, viewport.Height);
+            if (clean) return false;
+            clean = pointerLayer;
             jpeg.SetLength(0);
             using (Bitmap image = new Bitmap(width, height))
+            using (Graphics graphics = Graphics.FromImage(image))
+            {
+                graphics.Clear(clean ? Color.White : Color.Black);
                 image.Save(jpeg, ImageFormat.Jpeg);
+            }
             return true;
         }
         public void Dispose() { }
@@ -125,11 +153,12 @@ internal static class HostShareTests
     {
         DesktopOutputQueue latest = new DesktopOutputQueue();
         CapturedFrame capture = new CapturedFrame(), sending = new CapturedFrame();
+        PerformanceSample sample;
         capture.Width = 1;
         latest.Publish(ref capture);
         capture.Width = 2;
         latest.Publish(ref capture);
-        Check(latest.Take(ref sending) == DesktopOutput.Frame && sending.Width == 2, "send newest completed frame");
+        Check(latest.Take(ref sending, out sample) == DesktopOutput.Frame && sending.Width == 2, "send newest completed frame");
         for (int i = 3; i <= 30; i++)
         {
             capture.Width = i;
@@ -137,12 +166,19 @@ internal static class HostShareTests
         }
         Check(sending.Width == 2, "slow network writer retains exclusive frame ownership");
         Check(latest.RequestTerminal() && latest.RequestTerminal(), "queue the viewer shortcut without blocking the UI");
-        Check(latest.Take(ref sending) == DesktopOutput.OpenTerminal && sending.Width == 2, "shortcut precedes pending frame");
-        Check(latest.Take(ref sending) == DesktopOutput.Frame && sending.Width == 30, "one prompt, newest frame preserved");
+        Check(latest.Take(ref sending, out sample) == DesktopOutput.OpenTerminal && sending.Width == 2, "shortcut precedes pending frame");
+        latest.PublishPerformance(new PerformanceSample { RequestId = 1 });
+        latest.PublishPerformance(new PerformanceSample { RequestId = 2 });
+        Check(latest.Take(ref sending, out sample) == DesktopOutput.Performance && sample.RequestId == 2 &&
+            sending.Width == 2, "coalesce readings without disturbing the frame");
+        Check(latest.Take(ref sending, out sample) == DesktopOutput.Frame && sending.Width == 30 && sample == null,
+            "one prompt, newest frame preserved");
         latest.RequestTerminal();
-        Check(latest.Take(ref sending) == DesktopOutput.OpenTerminal, "a static desktop delivers the shortcut");
+        Check(latest.Take(ref sending, out sample) == DesktopOutput.OpenTerminal, "a static desktop delivers the shortcut");
+        latest.PublishPerformance(new PerformanceSample { RequestId = 3 });
         latest.Stop();
-        Check(!latest.RequestTerminal() && latest.Take(ref sending) == DesktopOutput.Stopped, "closed session discards shortcuts");
+        Check(!latest.RequestTerminal() && latest.Take(ref sending, out sample) == DesktopOutput.Stopped && sample == null,
+            "closed session discards shortcuts and samples");
     }
 
     private static TcpClient Connect()
@@ -155,6 +191,33 @@ internal static class HostShareTests
             return client;
         }
         catch { client.Close(); throw; }
+    }
+
+    private static void TemporaryGuest(byte request)
+    {
+        var window = new HostWindow();
+        var host = new HostShare(window, new LanSubnet(), null);
+        host.Start();
+        try
+        {
+            using (var client = Connect())
+            using (var tls = DesktopProtocol.OpenViewer(client.GetStream(), host.Invitation))
+            {
+                Check(SpinWait.SpinUntil(() => Volatile.Read(ref window.Requests) == 1, 5000) && host.Answer(true) &&
+                    DesktopProtocol.ReadDecision(tls), "temporary invite still needs initial approval");
+                CheckPerformance(tls, 31);
+                DesktopProtocol.WriteInput(tls, new DesktopInput(InputKind.Move, 10, 10));
+                Check(HostInput.Received.WaitOne(5000) && host.IsCurrentInput(HostInput.LastMessageTag) &&
+                    !host.IsTrustedInput(HostInput.LastMessageTag), "guest cannot manage projects");
+                host.SetLocalDialogOpen(true);
+                DesktopProtocol.WriteInput(tls, new DesktopInput(InputKind.ButtonDown, 12, 16, 1));
+                Check(HostInput.Ignored.WaitOne(5000), "guest cannot approve a private dialog");
+                DesktopProtocol.WriteTag(tls, request);
+                Check(window.Ended.WaitOne(5000) && window.Terminal == null && window.Clipboard == null,
+                    "guest cannot request attached services");
+            }
+        }
+        finally { host.Stop("test complete"); }
     }
 
     private static void SessionLifecycle()
@@ -205,27 +268,92 @@ internal static class HostShareTests
                     while ((packet = DesktopProtocol.ReadTag(stream)) != DesktopProtocol.OpenViewerTerminal &&
                         promptWait.ElapsedMilliseconds < 3000) DesktopProtocol.ReadFrame(stream, packet);
                     Check(packet == DesktopProtocol.OpenViewerTerminal, "open prompt received over the authenticated desktop connection");
+                    DesktopProtocol.WriteTag(stream, DesktopProtocol.StartAgentTerminal);
+                    while ((packet = DesktopProtocol.ReadTag(stream)) != DesktopProtocol.TerminalReady)
+                        DesktopProtocol.ReadFrame(stream, packet);
+                    Check(DesktopProtocol.ReadTerminalKey(stream) == window.TerminalCode && window.Terminal.CanRead,
+                        "session-bound terminal pairing");
+                    Check(DesktopProtocol.SupportsClipboard(stream.RemoteCertificate), "clipboard capability advertised");
+                    DesktopProtocol.WriteTag(stream, DesktopProtocol.StartClipboard);
+                    while ((packet = DesktopProtocol.ReadTag(stream)) != DesktopProtocol.ClipboardReady)
+                        DesktopProtocol.ReadFrame(stream, packet);
+                    Check(DesktopProtocol.ReadTerminalKey(stream) == window.ClipboardCode && window.Clipboard.CanRead &&
+                        window.TerminalCode != window.ClipboardCode, "clipboard has an independent desktop grant");
+                    if (i != 0) DesktopProtocol.WriteTag(stream, DesktopProtocol.StopClipboard);
                     DesktopProtocol.WriteInput(stream, new DesktopInput(InputKind.Move, 40, 50));
                     Check(HostInput.Received.WaitOne(5000), "desktop input continues after the shortcut");
+                    if (i != 0) Check(!window.Clipboard.CanRead && window.Terminal.CanRead, "stopping clipboard preserves terminal");
                     oldTag = clickTag;
                     using (TcpClient busy = Connect())
                     {
                         try { Check(busy.GetStream().ReadByte() == -1, "second viewer refused"); }
                         catch (IOException) { checks++; }
                     }
-                    if (i == 1)
+                    if (i == 0)
+                    {
+                        CheckPerformance(stream, 45001);
+                        CheckPointerStream(stream);
+                    }
+                    else
                     {
                         ExchangeFiles(host, window, stream);
                         HostDesktop.Unlocked = false;
                         host.CheckLocalState();
                     }
                 }
-                if (i == 0) Check(window.Waiting.WaitOne(5000), "reusable code rearmed");
+                if (i == 0) Check(window.Waiting.WaitOne(5000) && !window.Terminal.CanRead && !window.Clipboard.CanRead,
+                    "attached services stop before reusable code rearmed");
             }
             Check(window.Ended.WaitOne(5000), "lock stopped listener");
             Check(window.Requests == 0 && window.Connected == 2, "no second approval in reusable mode");
         }
         finally { host.Stop("test done"); HostDesktop.Unlocked = true; }
+    }
+
+    private static void CheckPerformance(SslStream stream, int id)
+    {
+        Check(DesktopProtocol.SupportsPerformance(stream.RemoteCertificate), "performance advertised");
+        DesktopProtocol.WriteInput(stream, new DesktopInput(InputKind.RequestPerformance, id));
+        int tag;
+        var timeout = Stopwatch.StartNew();
+        while ((tag = DesktopProtocol.ReadTag(stream)) != DesktopProtocol.PerformanceUpdate)
+        {
+            if (timeout.ElapsedMilliseconds > 5000) throw new TimeoutException("No performance response");
+            DesktopProtocol.ReadFrame(stream, tag);
+        }
+        PerformanceSample sample = DesktopProtocol.ReadPerformance(stream);
+        Check(sample.RequestId == id && sample.TotalMemory > 0 && sample.UptimeSeconds >= 0 &&
+            sample.CpuPercent == -1 && sample.SendBytesPerSecond == -1, "per-session baseline over TLS");
+        Check(!HostInput.Received.WaitOne(0), "performance request did not inject input");
+    }
+
+    private static void CheckPointerStream(SslStream stream)
+    {
+        Check(DesktopProtocol.SupportsPointer(stream.RemoteCertificate), "separate pointer advertised");
+        DesktopProtocol.WriteTag(stream, DesktopProtocol.EnablePointer);
+        DesktopFrame background = null;
+        Stopwatch timeout = Stopwatch.StartNew();
+        int tag;
+        while ((tag = DesktopProtocol.ReadTag(stream)) != DesktopProtocol.PointerUpdate)
+        {
+            if (timeout.ElapsedMilliseconds > 5000) throw new TimeoutException("No pointer after opt-in");
+            background = DesktopProtocol.ReadFrame(stream, tag);
+        }
+        Check(background != null, "pointer opt-in publishes a fresh background");
+        using (var bytes = new MemoryStream(background.Jpeg))
+        using (var image = new Bitmap(bytes))
+            Check(image.GetPixel(0, 0).R > 240, "the clean background precedes the first pointer");
+        DesktopPointer first = DesktopProtocol.ReadPointer(stream, null), previous = first;
+        int moves = FrameClock.TargetFramesPerSecond;
+        Stopwatch elapsed = Stopwatch.StartNew();
+        for (int x = 1; x <= moves; x++)
+        {
+            Check(DesktopProtocol.ReadTag(stream) == DesktopProtocol.PointerUpdate, "movement without full JPEG");
+            previous = DesktopProtocol.ReadPointer(stream, previous);
+            Check(previous.X == x && previous.Shape == first.Shape, "ordered movement reuses shape");
+        }
+        Console.WriteLine("Loopback TLS pointer: {0:F1} updates/s, {1} moves, no extra JPEGs.",
+            moves / elapsed.Elapsed.TotalSeconds, moves);
     }
 
     private static void ExchangeFiles(HostShare share, HostWindow window, SslStream stream)
@@ -253,7 +381,8 @@ internal static class HostShareTests
                 Check(HostInput.Received.WaitOne(5000), "the Host still handles pointer motion while a file is offered");
                 share.SetLocalDialogOpen(true);
                 lock (writeGate) DesktopProtocol.WriteInput(stream, new DesktopInput(InputKind.ButtonDown, 100, 150, 1));
-                Check(HostInput.Ignored.WaitOne(5000), "an independent Host pairing or configuration prompt still pauses input");
+                Check(HostInput.Received.WaitOne(5000) && share.IsTrustedInput(HostInput.LastMessageTag),
+                    "control code viewer can operate Host pairing and configuration prompts");
                 lock (writeGate) DesktopProtocol.WriteInput(stream, new DesktopInput(InputKind.ReleaseAll));
                 Check(HostInput.Received.WaitOne(5000), "the release-only command remains available during a private prompt");
                 share.SetLocalDialogOpen(false);
@@ -291,7 +420,12 @@ internal static class HostShareTests
         {
             RateLimit();
             TestFrameHandoff();
-            if (Array.IndexOf(args, "--tcp") >= 0) SessionLifecycle();
+            if (Array.IndexOf(args, "--tcp") >= 0)
+            {
+                SessionLifecycle();
+                TemporaryGuest(DesktopProtocol.StartAgentTerminal);
+                TemporaryGuest(DesktopProtocol.StartClipboard);
+            }
             Console.WriteLine("Passed {0} host sharing checks.", checks);
             return 0;
         }

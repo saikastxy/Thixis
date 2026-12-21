@@ -5,6 +5,7 @@ using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using LanDesktop.Controller;
 using Microsoft.Win32;
@@ -124,7 +125,7 @@ namespace LanDesktop.Direct
     {
         private const string Title = "Thixis · 被控端";
         private const string OfferPrefix = "有文件待接收 · ";
-        private static readonly Color Ink = Thixis.Ink, Accent = Thixis.Blue;
+        private static readonly Color Ink = Thixis.Ink, Accent = Thixis.Accent;
         private readonly ComboBox networks = new NetworkPicker();
         private readonly SegmentBar mode = new SegmentBar("控制码直连", Glyph.Key, "一次性配对码", Glyph.Shield);
         private readonly TextBox pairing = new TextBox();
@@ -199,7 +200,7 @@ namespace LanDesktop.Direct
                     TextFormatFlags.NoPrefix);
                 g.TranslateTransform(Width - 12 * s, Height / 2f);
                 g.RotateTransform(90);
-                Art.Icon(g, Glyph.Collapse, -8 * s, -8 * s, 16 * s, Thixis.Blue);
+                Art.Icon(g, Glyph.Collapse, -8 * s, -8 * s, 16 * s, Accent);
             }
         }
 
@@ -260,8 +261,14 @@ namespace LanDesktop.Direct
             mode.Second.CheckedChanged += delegate { oneTimeHint.Visible = Legacy; };
             panel.Controls.Add(options, 0, 5);
 
-            var permissions = LabelText("桌面控制者可查看主屏幕、操作键鼠、添加只读项目，并在以下目录自动收发文件。\r\n" +
-                FileTransfer.HostAgentRoot);
+            var permissions = LabelText("");
+            Action explain = delegate {
+                permissions.Text = (Legacy ? "临时控制者可操作桌面、添加只读项目并收发文件。" :
+                    "持控制码者可完全操作桌面，管理项目读写、终端、剪贴板和文件覆盖。") +
+                    "\r\nAgent 文件夹　" + FileTransfer.HostAgentRoot;
+            };
+            explain();
+            mode.Second.CheckedChanged += delegate { explain(); };
             permissions.UseMnemonic = false;
             permissions.AutoEllipsis = true;
             permissions.ForeColor = Thixis.Muted;
@@ -269,7 +276,7 @@ namespace LanDesktop.Direct
             permissions.Padding = new Padding(32, 0, 0, 0);
             permissions.Paint += delegate(object sender, PaintEventArgs e) {
                 float s = e.Graphics.DpiX / 96f;
-                Art.Icon(e.Graphics, Glyph.Shield, 3 * s, permissions.Height / 2f - 11 * s, 21 * s, Thixis.Blue);
+                Art.Icon(e.Graphics, Glyph.Shield, 3 * s, permissions.Height / 2f - 11 * s, 21 * s, Accent);
             };
             panel.Controls.Add(permissions, 0, 6);
 
@@ -430,6 +437,11 @@ namespace LanDesktop.Direct
             return tag == IntPtr.Zero || (share != null && share.IsCurrentInput(tag));
         }
 
+        private bool AcceptsManagementInput(IntPtr tag)
+        {
+            return tag == IntPtr.Zero || (share != null && share.IsTrustedInput(tag));
+        }
+
         private void OpenProjects()
         {
             if (!AcceptsProjectInput(HostInput.RemoteMessageTag()))
@@ -445,7 +457,8 @@ namespace LanDesktop.Direct
             }
             var network = networks.SelectedItem as InterfaceItem;
             if (network == null) { status.Text = "请先选择项目共享使用的局域网网卡。"; return; }
-            projectWindow = new HostProjectWindow(network.Local, projectSharing, SetLocalDialogOpen, AcceptsProjectInput);
+            projectWindow = new HostProjectWindow(network.Local, projectSharing, SetLocalDialogOpen,
+                AcceptsProjectInput, AcceptsManagementInput);
             projectWindow.FormClosed += delegate
             {
                 projectWindow = null;
@@ -487,7 +500,7 @@ namespace LanDesktop.Direct
         private void UpdateInputPermission()
         {
             if (share != null) share.SetLocalDialogOpen(localDialogOpen || overwriteDialogOpen ||
-                (terminalWindow != null && terminalWindow.ChoosingPairingCode) ||
+                (terminalWindow != null && terminalWindow.WaitingForApproval) ||
                 (clipboardWindow != null && clipboardWindow.WaitingForApproval));
         }
 
@@ -508,7 +521,7 @@ namespace LanDesktop.Direct
             InterfaceItem selected = networks.SelectedItem as InterfaceItem;
             terminalWindow = new HostTerminalWindow(selected == null ? null : Ipv4.Format(selected.Local.Address),
                 ShowTerminalSetup, OpenClipboard, RouteTerminalClickToViewer);
-            terminalWindow.PairingDialogChanged += UpdateInputPermission;
+            terminalWindow.ApprovalStateChanged += UpdateInputPermission;
             terminalWindow.FormClosed += delegate { terminalWindow = null; UpdateInputPermission(); };
             terminalWindow.Show(this);
         }
@@ -516,10 +529,10 @@ namespace LanDesktop.Direct
         private bool RouteTerminalClickToViewer()
         {
             IntPtr tag = HostInput.RemoteMessageTag();
-            if (tag == IntPtr.Zero) return false;
+            if (AcceptsManagementInput(tag)) return false;
             if (share == null || !share.RequestViewerTerminal(tag))
             {
-                const string hint = "请在控制端桌面窗口右上角点“远程终端”，输入本机已设置的终端配对码。";
+                const string hint = "请在控制端桌面窗口的侧边工具栏点“终端”。";
                 status.Text = hint;
                 if (terminalWindow != null) terminalWindow.ShowConnectionHint(hint);
             }
@@ -534,7 +547,7 @@ namespace LanDesktop.Direct
             try
             {
                 using (HostTerminalSetup dialog = new HostTerminalSetup(
-                    selected == null ? null : selected.Local, connectedPeer, currentShare != null))
+                    selected == null ? null : selected.Local, connectedPeer, currentShare != null && Legacy))
                     dialog.ShowDialog(terminalWindow);
             }
             finally { SetLocalDialogOpen(false); }
@@ -623,7 +636,7 @@ namespace LanDesktop.Direct
                 networks.Enabled = refresh.Enabled = mode.Enabled = false;
                 AcceptButton = null;
                 Text = "Thixis · 正在共享 · " + Environment.MachineName;
-                Brand.State("等待连接", Thixis.Blue);
+                Brand.State("等待连接", Accent);
                 status.Text = Legacy ? "请把地址和一次性配对码交给控制端。邀请 5 分钟内有效，收到请求后请在此确认。" : WaitingMessage();
                 if (!Legacy)
                 {
@@ -694,7 +707,7 @@ namespace LanDesktop.Direct
             if (share == null || pendingPeer == null) return;
             bool accepted = share.Answer(accept);
             allow.Visible = decline.Visible = false;
-            Brand.State(accepted ? "正在接入" : "请求结束", Thixis.Blue);
+            Brand.State(accepted ? "正在接入" : "请求结束", Accent);
             status.Text = accepted ? "正在接入控制端…" : "控制请求已拒绝或过期。";
             pendingPeer = null;
         }
@@ -723,6 +736,35 @@ namespace LanDesktop.Direct
             });
         }
 
+        public IDisposable StartAttachedService(HostShare source, uint local, uint peer, string key, bool clipboard)
+        {
+            string name = clipboard ? "剪贴板" : "终端";
+            try
+            {
+                var service = new AttachedService(Ipv4.Format(local), Ipv4.Format(peer), key, clipboard, delegate {
+                    Dispatch(source, delegate { UpdateAttachedState(clipboard, false); });
+                });
+                Dispatch(source, delegate { UpdateAttachedState(clipboard, true); });
+                return service;
+            }
+            catch (Exception ex)
+            {
+                Dispatch(source, delegate { status.Text = "无法开启" + name + "。" + ex.Message; });
+                return null;
+            }
+        }
+
+        private bool sharingTerminal, sharingClipboard;
+
+        private void UpdateAttachedState(bool clipboard, bool active)
+        {
+            if (clipboard) sharingClipboard = active;
+            else sharingTerminal = active;
+            string services = "桌面" + (sharingTerminal ? "、终端" : "") + (sharingClipboard ? "、剪贴板" : "");
+            Text = "Thixis · 共享" + services + "给 " + connectedPeer;
+            if (stop.Enabled) status.Text = connectedPeer + " 正在使用" + services + "。停止桌面共享可同时断开。";
+        }
+
         public void ShowConnected(HostShare source, string address)
         {
             Dispatch(source, delegate
@@ -730,6 +772,7 @@ namespace LanDesktop.Direct
                 if (!stop.Enabled) return;
                 Brand.State("正在共享", Thixis.Ready);
                 connectedPeer = address;
+                sharingTerminal = sharingClipboard = false;
                 if (!Legacy)
                 {
                     pairing.UseSystemPasswordChar = true;
@@ -738,7 +781,7 @@ namespace LanDesktop.Direct
                 }
                 Text = "Thixis · 正在共享给 " + address;
                 status.ForeColor = Accent;
-                status.Text = address + " 正在查看和控制本机主屏幕。";
+                status.Text = address + (Legacy ? " 正在临时控制本机主屏幕。" : " 已通过控制码认证，可管理桌面及共享设置。");
             });
         }
 
@@ -755,7 +798,7 @@ namespace LanDesktop.Direct
             if (activeFiles == null) return;
             if (fileWindow == null)
             {
-                fileWindow = new FileTransferWindow(activeFiles, connectedPeer ?? "控制端");
+                fileWindow = new FileTransferWindow(activeFiles, connectedPeer ?? "控制端", ImportProject);
                 fileWindow.HandleCreated += delegate { transferWindowHandle = fileWindow.Handle; };
                 fileWindow.HandleDestroyed += delegate { transferWindowHandle = IntPtr.Zero; };
                 fileWindow.FormClosed += delegate { fileWindow = null; };
@@ -763,6 +806,64 @@ namespace LanDesktop.Direct
             // This window is part of the shared desktop. Opening it must leave
             // the peer's mouse and keyboard live, including during a receive.
             fileWindow.Present(this, true);
+        }
+
+        private bool importing;
+
+        private async void ImportProject(string zip)
+        {
+            if (importing) return;
+            var origin = activeFiles;
+            var owner = fileWindow;
+            var tag = HostInput.RemoteMessageTag();
+            Func<bool> current = () => !IsDisposed && origin != null && activeFiles == origin &&
+                fileWindow == owner && !owner.IsDisposed && AcceptsManagementInput(tag);
+            if (!current()) { status.Text = "请用桌面控制码连接后再导入项目。"; return; }
+            importing = true;
+            if (tag == IntPtr.Zero) SetLocalDialogOpen(true);
+            try
+            {
+                string parent;
+                using (var picker = new FolderBrowserDialog { Description = "选择项目父目录。将自动创建一层项目文件夹。" })
+                {
+                    if (picker.ShowDialog(owner) != DialogResult.OK || !current()) return;
+                    parent = picker.SelectedPath;
+                }
+                using (var plan = await Task.Run(() => new ProjectArchive(zip, parent)))
+                {
+                    if (!current()) return;
+                    string preview = plan.Target + "\r\n" + plan.Count + " 个文件　·　" +
+                        FileTransferWindow.FileSize(plan.Bytes) + "\r\n\r\n";
+                    try { plan.CheckTarget(projectSharing); }
+                    catch (Exception ex)
+                    {
+                        MessageBox.Show(owner, preview + ex.Message, "项目导入冲突", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return;
+                    }
+                    string code = projectSharing.Server.Code;
+                    if (MessageBox.Show(owner, preview + "无同名冲突。将添加为只读项目，断开现有项目连接并生成新项目码。继续吗？",
+                        "导入为项目", MessageBoxButtons.OKCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2)
+                        != DialogResult.OK || !current()) return;
+                    owner.Text = "文件传输 · 正在解压 " + plan.Count + " 个文件…";
+                    await Task.Run(() => plan.Extract());
+                    if (!current()) return;
+                    if (projectSharing.Server == null || projectSharing.Server.Code != code)
+                        throw new InvalidOperationException("项目清单已变化，请重新预览并确认。");
+                    plan.Publish(projectSharing);
+                    OpenProjects();
+                    status.Text = "已导入 " + plan.Count + " 个文件。项目默认只读，项目码已更新。";
+                }
+            }
+            catch (Exception ex)
+            {
+                if (current()) MessageBox.Show(owner, ex.Message, "无法导入项目", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            finally
+            {
+                importing = false;
+                if (!owner.IsDisposed) owner.Text = "文件传输";
+                if (tag == IntPtr.Zero) SetLocalDialogOpen(false);
+            }
         }
 
         private void RefreshOfferNotice()
@@ -802,7 +903,7 @@ namespace LanDesktop.Direct
                 connectedPeer = null;
                 SetFiles(null);
                 Text = "Thixis · 正在共享 · " + Environment.MachineName;
-                Brand.State("等待连接", Thixis.Blue);
+                Brand.State("等待连接", Accent);
                 status.ForeColor = Ink;
                 status.Text = "控制端已断开。" + WaitingMessage();
             });

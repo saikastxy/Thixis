@@ -13,6 +13,9 @@ namespace LanDesktop.Controller
     {
         private readonly Action<DesktopInput> send;
         private Bitmap desktop;
+        private DesktopPointer pointer;
+        private Bitmap pointerImage;
+        private byte[] pointerPixels;
         internal readonly GlassToolbar Tools;
         private MouseButtons pressed;
         private readonly Stopwatch rateWindow = new Stopwatch();
@@ -30,7 +33,7 @@ namespace LanDesktop.Controller
                 ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
             TabStop = true;
             ImeMode = ImeMode.Disable;
-            BackColor = Color.FromArgb(29, 36, 40);
+            BackColor = Art.Gray(26);
             AccessibleName = "被控端当前桌面";
             if (tools != null)
             {
@@ -137,9 +140,10 @@ namespace LanDesktop.Controller
                 (next == null ? Size.Empty : next.Size);
             desktop = next;
             newFrame = next != null;
-            if (sizeChanged && Tools != null) BackColor = next == null ? Thixis.Canvas : Color.FromArgb(13, 29, 32);
+            if (sizeChanged && Tools != null) BackColor = next == null ? Thixis.Canvas : Art.Gray(26);
             if (next == null)
             {
+                ClearPointer();
                 rateWindow.Reset();
                 paintedFrames = 0;
                 paintRate = null;
@@ -152,6 +156,42 @@ namespace LanDesktop.Controller
                 RefreshLocalCursor();
             }
             Invalidate();
+        }
+
+        private void ClearPointer()
+        {
+            pointer = null;
+            if (pointerImage != null) pointerImage.Dispose();
+            pointerImage = null;
+            pointerPixels = null;
+        }
+
+        private Rectangle PointerBounds(Rectangle frame)
+        {
+            if (pointer == null || pointer.Shape == null || frame.IsEmpty) return Rectangle.Empty;
+            PointerShape shape = pointer.Shape;
+            // Match Map's inclusive endpoints, even when a downscaled desktop
+            // puts the last remote pixel less than half a display pixel from the edge.
+            int x = (int)Math.Round(pointer.X * (frame.Width - 1.0) / Math.Max(1, pointer.ScreenWidth - 1));
+            int y = (int)Math.Round(pointer.Y * (frame.Height - 1.0) / Math.Max(1, pointer.ScreenHeight - 1));
+            double sx = (double)frame.Width / pointer.ScreenWidth, sy = (double)frame.Height / pointer.ScreenHeight;
+            int w = Math.Max(1, (int)Math.Round(shape.Width * sx)), h = Math.Max(1, (int)Math.Round(shape.Height * sy));
+            return new Rectangle(frame.X + x - Math.Min(w - 1, (int)Math.Round(shape.HotX * sx)),
+                frame.Y + y - Math.Min(h - 1, (int)Math.Round(shape.HotY * sy)), w, h);
+        }
+
+        internal void ShowPointer(DesktopPointer next)
+        {
+            if (next != null && next.Matches(pointer)) return;
+            Rectangle frame = FrameBounds, visible = Rectangle.Intersect(frame, ClientRectangle);
+            Rectangle old = Rectangle.Intersect(PointerBounds(frame), visible);
+            if (next == null || pointer == null || next.Shape != pointer.Shape) ClearPointer();
+            pointer = next;
+            Rectangle current = Rectangle.Intersect(PointerBounds(frame), visible);
+            // Invalidate separately so a jump across the screen doesn't dirty
+            // everything in between. Invalidate(Rectangle.Empty) means all pixels.
+            if (old.Width > 0 && old.Height > 0) { newFrame = true; Invalidate(old); }
+            if (current != old && current.Width > 0 && current.Height > 0) { newFrame = true; Invalidate(current); }
         }
 
         public int? ReadPaintRate()
@@ -183,7 +223,7 @@ namespace LanDesktop.Controller
                 if (Tools.Hit(location) != GlassAction.None) return Cursors.Hand;
                 if (Tools.Holding) return Cursor;
             }
-            // The host draws its own cursor into the frame.
+            // The remote pointer is either a separate layer or part of a legacy frame.
             return PointerActive && ClientRectangle.Contains(location) && FrameBounds.Contains(location) ? null : Cursor;
         }
 
@@ -223,9 +263,10 @@ namespace LanDesktop.Controller
                 Cursor.Current = LocalCursorAt(PointToClient(screenPoint));
         }
 
-        protected override void OnSizeChanged(EventArgs e)
+        // At 100% the scroll bars can change the client area after SizeChanged.
+        protected override void OnClientSizeChanged(EventArgs e)
         {
-            base.OnSizeChanged(e);
+            base.OnClientSizeChanged(e);
             if (Tools != null) Tools.Refit();
             RefreshLocalCursor();
         }
@@ -254,15 +295,35 @@ namespace LanDesktop.Controller
         [DllImport("gdi32.dll")]
         private static extern int SetStretchBltMode(IntPtr dc, int mode);
         [DllImport("gdi32.dll")]
+        private static extern int SaveDC(IntPtr dc);
+        [DllImport("gdi32.dll")]
+        private static extern bool RestoreDC(IntPtr dc, int saved);
+        [DllImport("gdi32.dll")]
+        private static extern int IntersectClipRect(IntPtr dc, int left, int top, int right, int bottom);
+        [DllImport("gdi32.dll")]
         private static extern bool SetBrushOrgEx(IntPtr dc, int x, int y, out Point previous);
         [DllImport("gdi32.dll")]
         private static extern int StretchDIBits(IntPtr dc, int x, int y, int width, int height,
             int sourceX, int sourceY, int sourceWidth, int sourceHeight, IntPtr pixels,
             ref BitmapInfoHeader info, uint usage, uint operation);
 
-        internal static void PaintFrame(Graphics graphics, Bitmap bitmap, Rectangle visible, bool smooth = true)
+        internal static void PaintFrame(Graphics graphics, Bitmap bitmap, Rectangle visible, bool smooth = true,
+            Rectangle? damage = null)
         {
             int width = bitmap.Width, height = bitmap.Height;
+            if (damage.HasValue && visible.Size == bitmap.Size)
+            {
+                Rectangle part = Rectangle.Intersect(visible, damage.Value);
+                if (part.Width <= 0 || part.Height <= 0) return;
+                if ((long)part.Width * part.Height < (long)width * height / 4)
+                {
+                    // The fitted stream normally arrives at display resolution. Restore
+                    // only these source pixels without locking or blitting the full DIB.
+                    graphics.DrawImage(bitmap, part, part.X - visible.X, part.Y - visible.Y,
+                        part.Width, part.Height, GraphicsUnit.Pixel);
+                    return;
+                }
+            }
             PixelFormat format = bitmap.PixelFormat;
             bool packed32 = format == PixelFormat.Format32bppRgb || format == PixelFormat.Format32bppArgb ||
                 format == PixelFormat.Format32bppPArgb;
@@ -276,21 +337,32 @@ namespace LanDesktop.Controller
                 info.Height = data.Stride >= 0 ? -height : height;
                 IntPtr pixels = data.Stride >= 0 ? data.Scan0 : IntPtr.Add(data.Scan0, data.Stride * (height - 1));
                 IntPtr dc = graphics.GetHdc();
+                int saved = SaveDC(dc);
                 try
                 {
+                    // The double buffer's native DC need not inherit the GDI+ clip.
+                    // Keep the full filter mapping but only blit the damaged pixels.
+                    if (damage.HasValue && saved != 0)
+                    {
+                        Rectangle r = damage.Value;
+                        IntersectClipRect(dc, r.Left, r.Top, r.Right, r.Bottom);
+                    }
                     // No interpolation at 1:1. For a scaled view HALFTONE filters all contributing
                     // source pixels, so fine strokes do not disappear when the UI is busy.
-                    bool scaling = visible.Width != width || visible.Height != height;
-                    int previousMode = scaling ? SetStretchBltMode(dc, smooth ? 4 : 3) : 0;
-                    Point previousOrigin, ignored;
-                    previousOrigin = Point.Empty;
-                    bool originChanged = scaling && smooth && SetBrushOrgEx(dc, 0, 0, out previousOrigin);
+                    if (visible.Width != width || visible.Height != height)
+                    {
+                        SetStretchBltMode(dc, smooth ? 4 : 3);
+                        Point ignored;
+                        if (smooth) SetBrushOrgEx(dc, 0, 0, out ignored);
+                    }
                     copied = StretchDIBits(dc, visible.X, visible.Y, visible.Width, visible.Height,
                         0, 0, width, height, pixels, ref info, 0, 0xcc0020); // SRCCOPY
-                    if (previousMode != 0) SetStretchBltMode(dc, previousMode);
-                    if (originChanged) SetBrushOrgEx(dc, previousOrigin.X, previousOrigin.Y, out ignored);
                 }
-                finally { graphics.ReleaseHdc(dc); }
+                finally
+                {
+                    if (saved != 0) RestoreDC(dc, saved);
+                    graphics.ReleaseHdc(dc);
+                }
             }
             finally { bitmap.UnlockBits(data); }
             if (copied == 0 || copied == -1)
@@ -302,17 +374,68 @@ namespace LanDesktop.Controller
             }
         }
 
+        private void PaintPointer(Graphics graphics, Rectangle frame, Rectangle damage)
+        {
+            Rectangle box = PointerBounds(frame);
+            if (box.IsEmpty || !box.IntersectsWith(damage)) return;
+            PointerShape shape = pointer.Shape;
+            // Reuse the sprite across position packets. Monochrome Windows
+            // cursors can invert the pixels underneath them (e.g. an I-beam).
+            if (pointerImage == null || pointerPixels != null)
+            {
+                if (pointerImage == null)
+                    pointerImage = new Bitmap(shape.Width, shape.Height, PixelFormat.Format32bppPArgb);
+                byte[] src = shape.Pixels;
+                for (int i = 0; i < src.Length; i += 4)
+                {
+                    if (src[i + 3] != 0 || (src[i] | src[i + 1] | src[i + 2]) == 0) continue;
+                    if (pointerPixels == null) pointerPixels = (byte[])src.Clone();
+                    int x = pointer.X - shape.HotX + i / 4 % shape.Width;
+                    int y = pointer.Y - shape.HotY + i / 4 / shape.Width;
+                    if (x < 0 || y < 0 || x >= pointer.ScreenWidth || y >= pointer.ScreenHeight)
+                    {
+                        Array.Clear(pointerPixels, i, 4);
+                        continue;
+                    }
+                    Color bg = desktop.GetPixel((int)((x + .5) * desktop.Width / pointer.ScreenWidth),
+                        (int)((y + .5) * desktop.Height / pointer.ScreenHeight));
+                    pointerPixels[i] = (byte)(bg.B ^ src[i]);
+                    pointerPixels[i + 1] = (byte)(bg.G ^ src[i + 1]);
+                    pointerPixels[i + 2] = (byte)(bg.R ^ src[i + 2]);
+                    pointerPixels[i + 3] = 255;
+                }
+                BitmapData data = pointerImage.LockBits(new Rectangle(Point.Empty, pointerImage.Size),
+                    ImageLockMode.WriteOnly, pointerImage.PixelFormat);
+                try { Marshal.Copy(pointerPixels ?? src, 0, data.Scan0, src.Length); }
+                finally { pointerImage.UnlockBits(data); }
+            }
+            GraphicsState state = graphics.Save();
+            try
+            {
+                graphics.SetClip(frame, CombineMode.Intersect);
+                if (box.Size == pointerImage.Size) graphics.DrawImageUnscaled(pointerImage, box.Location);
+                else
+                {
+                    graphics.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                    graphics.PixelOffsetMode = PixelOffsetMode.Half;
+                    graphics.DrawImage(pointerImage, box, 0, 0, shape.Width, shape.Height, GraphicsUnit.Pixel);
+                }
+            }
+            finally { graphics.Restore(state); }
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
             Rectangle visible = FrameBounds;
-            if (desktop != null && !visible.IsEmpty)
+            if (desktop != null && visible.IntersectsWith(e.ClipRectangle))
             {
-                PaintFrame(e.Graphics, desktop, visible);
+                PaintFrame(e.Graphics, desktop, visible, damage: e.ClipRectangle);
+                PaintPointer(e.Graphics, visible, e.ClipRectangle);
                 // Hover repaints must not contribute to the received frame rate.
                 if (newFrame) { paintedFrames++; newFrame = false; }
             }
-            if (Tools != null) Tools.Paint(e.Graphics, desktop);
+            if (Tools != null) Tools.Paint(e.Graphics, desktop, e.ClipRectangle);
         }
 
         internal bool MapPointer(Point location, bool clamp, out Point position)
@@ -521,6 +644,7 @@ namespace LanDesktop.Controller
 
         protected override void Dispose(bool disposing)
         {
+            if (disposing) ClearPointer();
             if (disposing && Tools != null) Tools.Dispose();
             if (disposing && desktop != null)
             {

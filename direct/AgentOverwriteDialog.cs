@@ -4,7 +4,7 @@ using System.Windows.Forms;
 
 namespace LanDesktop.Direct
 {
-    // The receiver decides locally. No tool or wire message confirms a replacement.
+    // Trusted uploads show this on the controller. Downloads remain local decisions.
     internal sealed class AgentOverwriteDialog : AcrylicWindow
     {
         private readonly Timer timer = new Timer { Interval = 250 };
@@ -47,7 +47,8 @@ namespace LanDesktop.Direct
                 Margin = new Padding(0, 8, 0, 0) };
             actions.Controls.AddRange(new Control[] { keep, replace });
             body.Controls.AddRange(new Control[] {
-                heading, Caption("来自 " + peer + " 的文件将保存到本机"),
+                heading, Caption(request.OnViewer ? "将替换被控端 " + peer + " 的 Agent 文件夹中的文件" :
+                    "来自 " + peer + " 的文件将保存到本机"),
                 Detail("目标文件", request.Target, 55),
                 Caption("原文件 " + FileTransferWindow.FileSize(request.ExistingBytes) + "　修改于 " +
                     request.Modified.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss") +
@@ -58,7 +59,7 @@ namespace LanDesktop.Direct
             Action refresh = delegate {
                 if (files.PendingOverwrite != request || request.SecondsLeft == 0)
                     DialogResult = DialogResult.Cancel;
-                else countdown.Text = "请在本机确认。剩余 " + request.SecondsLeft + " 秒，超时将保留原文件。";
+                else countdown.Text = "剩余 " + request.SecondsLeft + " 秒，超时将保留原文件。";
             };
             timer.Tick += delegate { refresh(); };
             Shown += delegate { keep.Focus(); refresh(); timer.Start(); };

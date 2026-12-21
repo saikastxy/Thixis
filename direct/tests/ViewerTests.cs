@@ -59,6 +59,30 @@ internal static class ViewerTests
         return image;
     }
 
+    private static void TestBrandArtwork()
+    {
+        foreach (Color accent in new[] { Art.LightTeal, Art.DarkTeal })
+        using (var image = new Bitmap(96, 96))
+        using (var g = Graphics.FromImage(image))
+        {
+            bool dark = accent == Art.DarkTeal;
+            Color canvas = Art.Gray(dark ? 23 : 250);
+            g.Clear(canvas);
+            Art.Mark(g, 6, 6, 84, Art.Gray(dark ? 242 : 35), accent);
+            Check(image.GetPixel(84, 12).ToArgb() == accent.ToArgb() &&
+                IsGrayscale(image, new Rectangle(0, 0, 76, 96)) &&
+                IsGrayscale(image, new Rectangle(76, 20, 20, 76)), "only the upper-right diamond is teal");
+            g.Clear(canvas);
+            Thixis.DotMatrix(g, 24, 72, 48, 3, 1);
+            Check(image.GetPixel(42, 48).ToArgb() == canvas.ToArgb(), "omit decoration in a narrow gap");
+            Thixis.DotMatrix(g, 12, 84, 48, 3, 1);
+            Check(image.GetPixel(6, 48).ToArgb() == canvas.ToArgb() &&
+                image.GetPixel(90, 48).ToArgb() == canvas.ToArgb() &&
+                (image.GetPixel(42, 48).ToArgb() == canvas.ToArgb()) == SystemInformation.HighContrast,
+                "keep the matrix between labels and hide it in high contrast");
+        }
+    }
+
     private static void TestAcrylicPainting()
     {
         using (var parent = new Panel { Size = new Size(600, 250), BackColor = Color.Bisque })
@@ -83,6 +107,21 @@ internal static class ViewerTests
                         "tab inherits the correct part of the selection track");
                 }
             }
+        }
+
+        // Use a symbol alone so the system's subpixel font rendering cannot add color.
+        using (var button = new AcrylicButton("", Glyph.Connect) { Size = new Size(120, 48), BackColor = Thixis.Card })
+        {
+            button.CreateControl();
+            using (var face = PaintClient(button))
+                Check(IsGrayscale(face, button.ClientRectangle), "secondary action uses neutral colors");
+            button.Primary = true;
+            using (var face = PaintClient(button))
+                Check(SystemInformation.HighContrast || !IsGrayscale(face, button.ClientRectangle),
+                    "primary action keeps its accent or uses the system contrast theme");
+            button.Enabled = false;
+            using (var face = PaintClient(button))
+                Check(IsGrayscale(face, button.ClientRectangle), "disabled action uses neutral colors");
         }
 
         if (!Thixis.Dark) return;
@@ -139,6 +178,10 @@ internal static class ViewerTests
 
     private static void TestTerminalPairing()
     {
+        Check(TerminalPairingDialog.InputError(false, "192.168.1.2", "") == null &&
+            TerminalPairingDialog.InputError(false, "", "") != null &&
+            TerminalPairingDialog.InputError(false, "1.1.1.1", "") != null,
+            "direct connection requires a private target and no password");
         string secret = " 实验终端🔑42 ";
         Check(TerminalPairingDialog.InputError(true, "192.168.1.2", secret) == null &&
             TerminalPairingDialog.InputError(false, "192.168.1.2", secret) == null, "both forms accept the same password");
@@ -148,6 +191,119 @@ internal static class ViewerTests
         string old = "LANT1-" + new string('A', 70);
         Check(TerminalPairingDialog.InputError(false, "", old) == null && TerminalPairingDialog.InputError(true,
             "192.168.1.2", old) != null, "only a controller can submit a complete legacy invitation");
+    }
+
+    private static void TestDesktopServices()
+    {
+        int starts = 0;
+        var stopped = new System.Threading.ManualResetEventSlim();
+        DesktopAttachment service = null;
+        service = new DesktopAttachment(false, tag => {
+            if (tag == DesktopProtocol.StartAgentTerminal) service.Ready("key" + ++starts);
+            else if (tag == DesktopProtocol.StopAgentTerminal) stopped.Set();
+        });
+        var first = Task.Run(() => service.Acquire());
+        var second = Task.Run(() => service.Acquire());
+        Task.WaitAll(first, second);
+        Check(starts == 1 && first.Result.Key == second.Result.Key, "interactive shell and Agent share one start");
+        first.Result.Dispose();
+        first.Result.Dispose();
+        Check(!stopped.Wait(100), "closing one window keeps the other terminal live");
+        second.Result.Dispose();
+        Check(stopped.Wait(2500), "last terminal releases its host listener");
+        using (var next = service.Acquire())
+        {
+            Check(starts == 2 && next.Key == "key2", "restart gets a fresh credential");
+            service.Close();
+            Reject<IOException>(() => service.Acquire(), "cannot reuse a closed desktop");
+        }
+        var started = new System.Threading.ManualResetEventSlim();
+        var clip = new DesktopAttachment(true, tag => { if (tag == DesktopProtocol.StartClipboard) started.Set(); });
+        Reject<InvalidDataException>(() => clip.Ready("unsolicited"), "clipboard requires a pending request");
+        var waiting = Task.Run(() => {
+            try { clip.Acquire(); return false; }
+            catch (IOException) { return true; }
+        });
+        Check(started.Wait(2500), "clipboard sends its own request");
+        clip.Close();
+        Check(waiting.Wait(2500) && waiting.Result, "disconnect cancels a pending clipboard request");
+    }
+
+    private static void TestWorkspace()
+    {
+        using (var workspace = new AgentWorkspace { ShowInTaskbar = false, Opacity = 0 })
+        using (var first = new ControllerProjectWindow("192.168.1.20"))
+        using (var second = new ControllerProjectWindow("192.168.1.21"))
+        {
+            workspace.Show();
+            workspace.AddSession(first);
+            workspace.AddSession(second);
+            Application.DoEvents();
+            Check(first.Padding.Top == 0 && second.Padding.Top == 0, "embedded tab pages have no second caption");
+            Check(!first.Visible && second.Visible && !first.IsDisposed && second.Text.Contains("192.168.1.21"),
+                "new device is selected and the previous project remains open");
+            workspace.AddSession(first);
+            Application.DoEvents();
+            Check(first.Visible && !second.Visible && first.Text.Contains("192.168.1.20"), "reactivate existing device");
+            first.Close();
+            Application.DoEvents();
+            Check(first.IsDisposed && !workspace.IsDisposed && second.Visible, "closing one tab keeps the other live");
+            workspace.Close();
+            Check(second.IsDisposed, "workspace close disposes each remaining connection");
+        }
+    }
+
+    private static void TestWindowFrame()
+    {
+        if (SystemInformation.HighContrast) return; // Use system-native chrome for high contrast.
+        using (var form = new AcrylicWindow { ShowInTaskbar = false, Opacity = 0, ClientSize = new Size(540, 340) })
+        {
+            var body = new Panel { Dock = DockStyle.Fill };
+            form.Controls.Add(body);
+            form.Show();
+            Application.DoEvents();
+            Check(body.Top == form.Padding.Top && body.Top >= 30 && body.Left > 0, "frame outside docked content");
+            int w = form.ClientSize.Width, h = form.ClientSize.Height;
+            Check(form.FrameHit(new Point(1, 1)) == 13 && form.FrameHit(new Point(w - 1, 1)) == 14 &&
+                form.FrameHit(new Point(1, h - 1)) == 16 && form.FrameHit(new Point(w - 1, h - 1)) == 17,
+                "four corner resize zones");
+            Check(form.FrameHit(new Point(w / 2, 1)) == 12 && form.FrameHit(new Point(w / 2, h - 1)) == 15 &&
+                form.FrameHit(new Point(1, h / 2)) == 10 && form.FrameHit(new Point(w - 1, h / 2)) == 11,
+                "four edge resize zones");
+            Check(form.FrameHit(new Point(w / 2, form.Padding.Top / 2)) == 2 &&
+                form.FrameHit(body.Location) == 1, "drag caption does not overlap content");
+            SendMessage(form.Handle, 0xa3, (IntPtr)2, IntPtr.Zero);
+            Application.DoEvents();
+            Check(form.WindowState == FormWindowState.Maximized && form.FrameHit(new Point(1, h / 2)) == 1,
+                "double click maximizes and disables resize zones");
+            SendMessage(form.Handle, 0xa3, (IntPtr)2, IntPtr.Zero);
+            Application.DoEvents();
+            Check(form.WindowState == FormWindowState.Normal && form.ClientSize == new Size(w,h), "restore keeps original size");
+            SendMessage(form.Handle, 0x112, (IntPtr)0xf020, IntPtr.Zero);
+            Application.DoEvents();
+            Check(form.WindowState == FormWindowState.Minimized, "minimize through native system command");
+            SendMessage(form.Handle, 0x112, (IntPtr)0xf120, IntPtr.Zero);
+            Application.DoEvents();
+            Check(form.WindowState == FormWindowState.Normal && form.ClientSize == new Size(w,h),
+                "restore from minimized keeps original size");
+            int count = 0;
+            foreach (Control button in form.Controls)
+                if (button is Button)
+                {
+                    Check(button.Bottom <= body.Top && button.Right <= form.ClientSize.Width &&
+                        !String.IsNullOrEmpty(button.AccessibleName), "caption button bounds and accessibility");
+                    count++;
+                }
+            Check(count == 3, "all window controls available");
+        }
+        using (var dialog = new TerminalPairingDialog("192.168.1.10", true, _ => true)
+            { ShowInTaskbar = false, Opacity = 0 })
+        {
+            dialog.Show();
+            Application.DoEvents();
+            Check(dialog.FrameHit(new Point(1,1)) == 2 && dialog.FrameHit(new Point(1,dialog.Height - 1)) == 1 &&
+                dialog.Controls.Count == 2 && dialog.Controls[0].Top == dialog.Padding.Top, "fixed dialog has only close and no resize");
+        }
     }
 
     private static void TestImage()
@@ -230,6 +386,14 @@ internal static class ViewerTests
             Check(target.GetPixel(40, 9).R > 240 && target.GetPixel(40, 39).B > 240,
                 "scaled frame keeps row order and colors");
             Check(target.GetPixel(3, 3).ToArgb() == Color.White.ToArgb(), "letterbox is preserved");
+            using (Graphics canvas = Graphics.FromImage(target))
+            {
+                canvas.Clear(Color.Lime);
+                ViewerSurface.PaintFrame(canvas, source, new Rectangle(9, 5, 62, 38),
+                    damage: new Rectangle(38, 37, 4, 4));
+            }
+            Check(target.GetPixel(40, 39).B > 240 && target.GetPixel(37, 39).G > 240 &&
+                target.GetPixel(40, 9).G > 240, "partial redraw keeps the scale and only restores dirty pixels");
         }
         using (Bitmap source = new Bitmap(160, 64, PixelFormat.Format32bppRgb))
         using (Bitmap target = new Bitmap(80, 32, PixelFormat.Format24bppRgb))
@@ -245,6 +409,79 @@ internal static class ViewerTests
                 ViewerSurface.PaintFrame(canvas, source, new Rectangle(-23, -9, source.Width, source.Height));
             Check(target.GetPixel(0, 10).R == 255 && target.GetPixel(1, 10).R == 0,
                 "cropped native view preserves individual pixels");
+            using (Graphics canvas = Graphics.FromImage(target))
+            {
+                canvas.Clear(Color.Lime);
+                ViewerSurface.PaintFrame(canvas, source, new Rectangle(-23, -9, source.Width, source.Height),
+                    damage: new Rectangle(4, 8, 12, 3));
+            }
+            Check(target.GetPixel(4, 9).R == 255 && target.GetPixel(5, 9).R == 0 &&
+                target.GetPixel(3, 9).ToArgb() == Color.Lime.ToArgb() &&
+                target.GetPixel(16, 9).ToArgb() == Color.Lime.ToArgb(),
+                "native cursor damage restores exact alternating pixels with a scroll offset");
+        }
+    }
+
+    private static void TestRemotePointer()
+    {
+        using (var surface = new ViewerSurface(delegate { }))
+        {
+            surface.ClientSize = new Size(240, 120);
+            surface.CreateControl();
+            var shape = new PointerShape(3, 1, 1, 0, new byte[] {
+                0, 0, 255, 255, 255, 255, 255, 0, 0, 128, 0, 128 });
+            var pointer = new DesktopPointer(30, 22, 120, 120, shape);
+            surface.ShowPointer(pointer); // May arrive while the first JPEG is decoding.
+            var desktop = new Bitmap(120, 120, PixelFormat.Format24bppRgb);
+            using (var g = Graphics.FromImage(desktop)) g.Clear(Color.FromArgb(20, 40, 80));
+            surface.ShowFrame(desktop);
+            using (Bitmap painted = PaintClient(surface))
+            {
+                Color xor = painted.GetPixel(90, 22), blend = painted.GetPixel(91, 22);
+                Check(painted.GetPixel(89, 22).R == 255 && xor.R == 235 && xor.G == 215 && xor.B == 175,
+                    "separate pointer uses the hotspot, fitted origin and monochrome inversion");
+                Check(Math.Abs(blend.G - 148) <= 1 && Math.Abs(blend.B - 40) <= 1,
+                    "pointer composites premultiplied alpha");
+                Check(desktop.GetPixel(89, 22).R == 20 && desktop.GetPixel(90, 22).R == 20 &&
+                    shape.Pixels[7] == 0, "pointer does not mutate the desktop or shared shape");
+            }
+            var dirty = new List<Rectangle>();
+            surface.Invalidated += delegate(object sender, InvalidateEventArgs e) { dirty.Add(e.InvalidRect); };
+            surface.ShowPointer(new DesktopPointer(0, 0, 120, 120, shape));
+            Check(dirty.Count == 2 && dirty.Contains(new Rectangle(89, 22, 3, 1)) &&
+                dirty.Contains(new Rectangle(60, 0, 2, 1)), "only the clipped old and new pointer areas are dirty");
+            using (Bitmap painted = PaintClient(surface))
+            {
+                Check(painted.GetPixel(89, 22).R == 20 && painted.GetPixel(60, 0).R == 235 &&
+                    painted.GetPixel(59, 0) == painted.GetPixel(58, 0), "no trail or drawing in the margin");
+            }
+            var next = new Bitmap(120, 120);
+            using (var g = Graphics.FromImage(next)) g.Clear(Color.White);
+            surface.ShowFrame(next);
+            using (Bitmap painted = PaintClient(surface))
+                Check(painted.GetPixel(60, 0).R == 0, "stationary XOR pointer follows background changes");
+            surface.ShowPointer(new DesktopPointer(0, 0, 120, 120, null));
+            using (Bitmap painted = PaintClient(surface))
+                Check(painted.GetPixel(60, 0).R == 255, "hide restores the pointer background");
+
+            var red = new byte[4 * 4 * 4];
+            for (int i = 0; i < red.Length; i += 4) red[i + 2] = red[i + 3] = 255;
+            surface.ShowPointer(new DesktopPointer(239, 239, 240, 240, new PointerShape(4, 4, 2, 2, red)));
+            using (Bitmap painted = PaintClient(surface))
+                Check(painted.GetPixel(179, 119).G < 100 && painted.GetPixel(177, 119).G == 255,
+                    "native pointer is scaled with the display and reaches the last fitted pixel");
+            surface.ShowFrame(null);
+            surface.ShowFrame(new Bitmap(120, 120));
+            using (Bitmap painted = PaintClient(surface))
+                Check(painted.GetPixel(179, 119).R == 0, "disconnect clears the sprite");
+            surface.ShowFrame(new Bitmap(640, 480));
+            surface.OriginalPixels = true;
+            surface.PerformLayout();
+            surface.AutoScrollPosition = new Point(37, 89);
+            surface.ShowPointer(new DesktopPointer(80, 110, 640, 480, shape));
+            using (Bitmap painted = PaintClient(surface))
+                Check(painted.GetPixel(42, 21).R == 255 && painted.GetPixel(42, 21).G == 0,
+                    "one-to-one pointer position includes both scroll offsets");
         }
     }
 
@@ -256,6 +493,42 @@ internal static class ViewerTests
     private static void Mouse(ViewerSurface surface, int message, Point p, int buttons = 0)
     {
         SendMessage(surface.Handle, message, (IntPtr)buttons, (IntPtr)((p.Y << 16) | (p.X & 65535)));
+    }
+
+    private static void CheckToolColumn(ViewerSurface surface, int expected, bool left = false)
+    {
+        var tools = surface.Tools;
+        Rectangle view = Rectangle.Intersect(surface.FrameBounds, surface.ClientRectangle);
+        Rectangle status = tools.BoundsOf(GlassAction.Status);
+        var buttons = new List<Rectangle>();
+        Rectangle column = Rectangle.Empty;
+        for (int i = 1; i < (int)GlassAction.Status; i++)
+        {
+            GlassAction action = (GlassAction)i;
+            Rectangle box = tools.BoundsOf(action);
+            if (box.IsEmpty) continue;
+            Check(view.Contains(box) && tools.Hit(Center(box)) == action && !box.IntersectsWith(status),
+                action + " is visible, clickable and clear of the status display");
+            Check(!buttons.Exists(other => box.Right != other.Right || box.IntersectsWith(other)),
+                action + " shares a single column without overlap");
+            buttons.Add(box);
+            column = column.IsEmpty ? box : Rectangle.Union(column, box);
+        }
+        int margin = left ? column.Left - view.Left : view.Right - column.Right;
+        Check(buttons.Count == expected && margin <= view.Width / 20 &&
+            Math.Abs((column.Top - view.Top) - (view.Bottom - column.Bottom)) <= 1,
+            "tools stay centered on the " + (left ? "left" : "right") + " edge of the visible desktop");
+    }
+
+    private static bool IsGrayscale(Bitmap image, Rectangle area)
+    {
+        for (int y = area.Top; y < area.Bottom; y++)
+        for (int x = area.Left; x < area.Right; x++)
+        {
+            Color color = image.GetPixel(x, y);
+            if (color.R != color.G || color.G != color.B) return false;
+        }
+        return true;
     }
 
     private static void TestGlass()
@@ -274,7 +547,18 @@ internal static class ViewerTests
             var tools = surface.Tools;
             tools.Update("1365 × 767", true, false, false, false);
             Check(tools.BoundsOf(GlassAction.Files).IsEmpty, "unsupported file transfer stays hidden");
+            Check(tools.BoundsOf(GlassAction.Performance).IsEmpty, "no polling controls on a legacy host");
+            CheckToolColumn(surface, 6);
             tools.Update("1365 × 767", true, true, false, false);
+            CheckToolColumn(surface, 7);
+            tools.Update("1365 × 767", true, true, false, false, true);
+            CheckToolColumn(surface, 8);
+            Point performance = Center(tools.BoundsOf(GlassAction.Performance));
+            Mouse(surface, 0x0201, performance, 1);
+            Mouse(surface, 0x0202, performance);
+            Check(actions.Count == 1 && actions[0] == GlassAction.Performance && sent.Count == 0 &&
+                tools.Description(GlassAction.Performance) == "被控端性能", "performance is a local action");
+            actions.Clear();
             var files = tools.BoundsOf(GlassAction.Files);
             Point file = Center(files);
             Point away = Center(surface.FrameBounds);
@@ -284,7 +568,7 @@ internal static class ViewerTests
             Point screen = surface.PointToScreen(file);
             AccessibleObject peer = surface.AccessibilityObject.HitTest(screen.X, screen.Y);
             Check(peer != null && peer.Role == AccessibleRole.PushButton && peer.Name == "文件传输" &&
-                surface.AccessibilityObject.GetChildCount() == 8, "painted buttons expose names and hit targets");
+                surface.AccessibilityObject.GetChildCount() == 9, "painted buttons expose names and hit targets");
             Mouse(surface, 0x0200, file);
             Mouse(surface, 0x0201, file, 1);
             Mouse(surface, 0x0202, file);
@@ -306,23 +590,33 @@ internal static class ViewerTests
             using (var g = Graphics.FromImage(canvas))
             {
                 g.Clear(Color.Fuchsia);
+                tools.Paint(g, image, new Rectangle(away, new Size(16, 16)));
+                Check(canvas.GetPixel(file.X, file.Y).ToArgb() == Color.Fuchsia.ToArgb(),
+                    "pointer damage outside the toolbar skips its glass effects");
                 tools.Paint(g, image);
                 var sample = new Point(file.X, files.Top + 6);
                 var lake = canvas.GetPixel(sample.X, sample.Y);
-                Check(lake.B > lake.R && canvas.GetPixel(away.X, away.Y).ToArgb() == Color.Fuchsia.ToArgb(),
-                    "lens samples underlying frame only inside the overlay");
+                Check(lake.B - lake.R > 64 && canvas.GetPixel(away.X, away.Y).ToArgb() == Color.Fuchsia.ToArgb(),
+                    "the glass lets at least half the navy background contrast through near the edge");
                 using (var red = Graphics.FromImage(image)) red.Clear(Color.Maroon);
                 tools.Paint(g, image);
                 var rose = canvas.GetPixel(sample.X, sample.Y);
                 Check(rose.R > lake.R && rose.B < lake.B && image.GetPixel(10, 10).R == 128,
                     "optics follow live frame changes without altering remote pixels");
+                using (var neutral = Graphics.FromImage(image)) neutral.Clear(Color.Gray);
+                g.Clear(Color.Gray);
+                tools.Paint(g, image);
+                Check(IsGrayscale(canvas, files), "ordinary tools add no color to a gray desktop");
+                Check(!IsGrayscale(canvas, tools.BoundsOf(GlassAction.Disconnect)), "disconnect stays distinct");
             }
 
+            sent.Clear();
             Point fold = Center(tools.BoundsOf(GlassAction.Fold));
             Mouse(surface, 0x0201, fold, 1);
             Mouse(surface, 0x0202, fold);
-            Check(tools.Folded && tools.Hit(file) == GlassAction.None && tools.BoundsOf(GlassAction.Status).IsEmpty,
-                "folding frees previously covered pixels");
+            Check(tools.Folded && tools.BoundsOf(GlassAction.Files).IsEmpty && tools.BoundsOf(GlassAction.Status).IsEmpty,
+                "folding hides file transfer and status");
+            CheckToolColumn(surface, 2);
             Check(surface.AccessibilityObject.GetChildCount() == 2 &&
                 surface.AccessibilityObject.GetChild(0).Name.StartsWith("展开工具") &&
                 surface.AccessibilityObject.GetChild(1).Name.StartsWith("重置键鼠"), "reset remains accessible when folded");
@@ -330,24 +624,96 @@ internal static class ViewerTests
             Mouse(surface, 0x0201, reset, 1);
             Mouse(surface, 0x0202, reset);
             Check(actions.Count == 2 && actions[1] == GlassAction.ResetInput, "folded reset button invokes its local action");
+            fold = Center(tools.BoundsOf(GlassAction.Fold));
             Mouse(surface, 0x0204, fold, 2);
             Mouse(surface, 0x0205, fold);
-            Check(tools.Hit(fold) == GlassAction.None && Center(tools.BoundsOf(GlassAction.Fold)).Y > away.Y,
-                "right-click relocates the last remaining control");
+            CheckToolColumn(surface, 2, left: true);
+            Check(tools.Folded && tools.Hit(fold) == GlassAction.None, "switching sides frees the covered pixels");
+            Point moved = Center(tools.BoundsOf(GlassAction.Fold));
+            Mouse(surface, 0x0204, moved, 2);
+            Mouse(surface, 0x0205, moved);
+            Check(tools.Folded && tools.Hit(fold) == GlassAction.Fold && sent.Count == 0,
+                "right-click restores the folded tools without sending input to the desktop");
             tools.Run(GlassAction.Fold);
+            surface.ClientSize = new Size(1600, 720); // Side margins around the fitted frame.
+            CheckToolColumn(surface, 8);
+            var corner = new Point(surface.FrameBounds.Right - 24, surface.FrameBounds.Top + 20);
+            Mouse(surface, 0x0201, corner, 1);
+            Mouse(surface, 0x0202, corner);
+            Check(sent.Count == 2 && sent[0].Kind == InputKind.ButtonDown && sent[1].Kind == InputKind.ButtonUp,
+                "clicks on remote title bar buttons reach the desktop");
+            surface.ClientSize = new Size(920, 640);
             surface.OriginalPixels = true;
             surface.AutoScrollPosition = new Point(70, 65);
-            Check(surface.ClientRectangle.Contains(tools.BoundsOf(GlassAction.Disconnect)), "controls stay in view at 1:1");
+            CheckToolColumn(surface, 8);
             surface.ClientSize = new Size(420, 260);
-            Check(surface.ClientRectangle.Contains(tools.BoundsOf(GlassAction.Pixels)) &&
-                tools.BoundsOf(GlassAction.Pixels).Right < tools.BoundsOf(GlassAction.Terminal).Left &&
-                surface.ClientRectangle.Contains(tools.BoundsOf(GlassAction.ResetInput)),
-                "compact tools fit the minimum window without overlap");
+            CheckToolColumn(surface, 8);
+            surface.OriginalPixels = false;
+            CheckToolColumn(surface, 8);
+            fold = Center(tools.BoundsOf(GlassAction.Fold));
+            Mouse(surface, 0x0204, fold, 2);
+            Mouse(surface, 0x0205, fold);
+            CheckToolColumn(surface, 8, left: true);
             tools.Update("disconnected", false, false, false, true);
             surface.ShowFrame(null);
-            Check(tools.BoundsOf(GlassAction.Pixels).IsEmpty && tools.BoundsOf(GlassAction.ResetInput).IsEmpty &&
+            Check(tools.BoundsOf(GlassAction.Performance).IsEmpty &&
+                tools.BoundsOf(GlassAction.Pixels).IsEmpty && tools.BoundsOf(GlassAction.ResetInput).IsEmpty &&
                 !tools.BoundsOf(GlassAction.Disconnect).IsEmpty,
                 "session end removes desktop-only actions");
+        }
+    }
+
+    private static bool Shows(Control parent, string text)
+    {
+        if ((parent.AccessibleName ?? "").Contains(text) || parent.Text.Contains(text)) return true;
+        foreach (Control child in parent.Controls) if (Shows(child, text)) return true;
+        return false;
+    }
+
+    private static void TestPerformance()
+    {
+        var queue = new ViewerInputQueue();
+        queue.Enqueue(new DesktopInput(InputKind.RequestPerformance, 1));
+        queue.Approve();
+        Check(queue.TryTake() == null, "no performance poll before consent");
+        queue.Enqueue(new DesktopInput(InputKind.RequestPerformance, 1));
+        queue.Enqueue(new DesktopInput(InputKind.RequestPerformance, 2));
+        queue.Reset();
+        Expect(queue, InputKind.ReleaseAll, 0, 0, 0);
+        Expect(queue, InputKind.RequestPerformance, 2, 0, 0);
+        queue.Enqueue(new DesktopInput(InputKind.RequestPerformance, 3));
+        queue.CancelPerformance();
+        Check(queue.TryTake() == null, "closing the panel cancels unsent polls");
+        queue.Stop();
+
+        int polls = 0;
+        using (var panel = new PerformanceWindow("fixture", () => ++polls))
+        {
+            panel.Tick(null, 0);
+            panel.Tick(new PerformanceSample { RequestId = 7, CpuPercent = 99 }, 50);
+            Check(polls == 1 && !Shows(panel, "99%"), "ignore a previous window's reply");
+            var sample = new PerformanceSample { RequestId = 1, CpuPercent = 31,
+                TotalMemory = 16L << 30, AvailableMemory = 4L << 30, TotalDisk = 2L << 40, FreeDisk = 0,
+                ReceiveBytesPerSecond = 0, SendBytesPerSecond = 1024, UptimeSeconds = 90061,
+                Gpus = new[] { new GpuSample { Name = "GPU-A", Percent = 76, DedicatedUsed = 2L << 30,
+                    DedicatedTotal = 8L << 30 }, new GpuSample { Name = "GPU-B", Percent = 0, SharedUsed = 512L << 20 } } };
+            panel.Tick(sample, 100);
+            Check(Shows(panel, "31%") && Shows(panel, "75%") && Shows(panel, "12 GB / 16 GB") &&
+                Shows(panel, "0 B / 2 TB") && Shows(panel, "0 B/s") && Shows(panel, "1 KB/s") &&
+                Shows(panel, "1 天 01:01:01"), "display host counters and distinguish zero from unavailable");
+            Check(Shows(panel, "GPU-A 使用率 76%") && Shows(panel, "GPU-B 使用率 0%") &&
+                Shows(panel, "2 GB / 8 GB") && Shows(panel, "512 MB"), "GPU readings stay separate");
+            panel.Tick(null, 1999);
+            Check(polls == 1, "rate-limited performance polling");
+            panel.Tick(null, 2000);
+            panel.Tick(null, 6100);
+            Check(polls == 2 && Shows(panel, "更新超时") && !Shows(panel, "31%") && !Shows(panel, "512 MB"),
+                "hide stale readings while a reply is missing");
+            panel.Tick(new PerformanceSample { RequestId = 2, CpuPercent = 88 }, 8000);
+            Check(polls == 3 && !Shows(panel, "88%"), "retry expired polls without showing late data");
+            panel.Tick(new PerformanceSample { RequestId = 3, CpuPercent = 10 }, 8200);
+            Check(Shows(panel, "10%") && Shows(panel, "暂无可用") && !Shows(panel, "GPU-A") &&
+                !Shows(panel, "更新超时"), "recover independently of GPU support");
         }
     }
 
@@ -616,10 +982,16 @@ internal static class ViewerTests
         TestOriginalPixels();
         TestImage();
         TestPainting();
+        TestRemotePointer();
+        TestBrandArtwork();
         TestAcrylicPainting();
         TestGlass();
+        TestPerformance();
         TestSshTerminal();
         TestTerminalPairing();
+        TestDesktopServices();
+        TestWindowFrame();
+        TestWorkspace();
         TestLocalCursor();
         TestDialogReleasesMouse();
         TestFileWindowActivation();

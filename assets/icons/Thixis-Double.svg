@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="-48 -48 96 96" width="1024" height="1024" role="img" aria-labelledby="title">
   <title id="title">Thixis Double</title>
-  <g fill="#0E3539">
+  <g fill="#232323">
     <path d="M0 -2 L-37 -39 L-34 -42 L0 -8 L34 -42 L37 -39 Z M-26 -42 L26 -42 L22 -38 L2 -38 L2 -18 L0 -16 L-2 -18 L-2 -38 L-22 -38 Z"/>
     <path transform="rotate(90)" d="M0 -2 L-37 -39 L-34 -42 L0 -8 L34 -42 L37 -39 Z M-26 -42 L26 -42 L22 -38 L2 -38 L2 -18 L0 -16 L-2 -18 L-2 -38 L-22 -38 Z"/>
     <path transform="rotate(180)" d="M0 -2 L-37 -39 L-34 -42 L0 -8 L34 -42 L37 -39 Z M-26 -42 L26 -42 L22 -38 L2 -38 L2 -18 L0 -16 L-2 -18 L-2 -38 L-22 -38 Z"/>

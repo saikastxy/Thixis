@@ -1,7 +1,9 @@
 using System;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
@@ -140,7 +142,8 @@ internal static class ProjectTests
         IntPtr tag = HostInput.LastMessageTag;
         string before = sharing.Server.Code;
         using (var editor = new HostProjectWindow(local, sharing, desktop.SetLocalDialogOpen,
-            input => input == IntPtr.Zero || desktop.IsCurrentInput(input)))
+            input => input == IntPtr.Zero || desktop.IsCurrentInput(input),
+            input => input == IntPtr.Zero || desktop.IsTrustedInput(input)))
         {
             // Drive the picker callback without bringing up a native dialog on the user's desktop.
             Check(editor.Handle != IntPtr.Zero, "project editor initialized");
@@ -152,10 +155,8 @@ internal static class ProjectTests
                 "remote cancel leaves grants and project code alone");
             bool paused = false;
             editor.AddFolder(IntPtr.Zero, delegate { paused = !desktop.IsCurrentInput(tag); return null; });
-            Check(paused && desktop.IsCurrentInput(tag), "local picker pauses and restores viewer input");
-            editor.AddFolder(tag, delegate { desktop.SetLocalDialogOpen(true); return root; });
-            desktop.SetLocalDialogOpen(false);
-            Check(sharing.Projects.Count == 0 && sharing.Server.Code == before, "revalidate the viewer on confirmation");
+            Check(!paused && desktop.IsTrustedInput(tag) && !desktop.IsTrustedInput(IntPtr.Add(tag, 1)),
+                "local picker remains usable only by the current trusted viewer");
             bool interactive = false;
             editor.AddFolder(tag, delegate {
                 DesktopProtocol.WriteInput(tls, new DesktopInput(InputKind.Move, 20, 50));
@@ -167,6 +168,12 @@ internal static class ProjectTests
             string after = sharing.Server.Code;
             editor.AddFolder(tag, delegate { return root; });
             Check(sharing.Projects.Count == 1 && sharing.Server.Code == after, "duplicate folder rejected without rotation");
+            editor.TogglePermission(IntPtr.Add(tag, 1));
+            Check(sharing.Projects[0].ReadOnly && sharing.Server.Code == after, "stale remote permission change rejected");
+            editor.TogglePermission(tag);
+            Check(!sharing.Projects[0].ReadOnly && sharing.Server.Code != after, "trusted remote control grants write");
+            editor.TogglePermission(tag);
+            Check(sharing.Projects[0].ReadOnly, "trusted remote control revokes write");
             editor.Close();
             return sharing.Projects[0];
         }
@@ -281,12 +288,18 @@ internal static class ProjectTests
             Check(tools.Contains("project_context") && !tools.Contains("desktop_key"), "project-only tool discovery");
             DenyCode(ProjectProtocol.NewCode());
             Check(a.Connect(host.Code).Length == 2 && b.Connect(host.Code).Length == 2, "project choices");
+            Check(a.Summary.Contains("待选择") && a.Summary.Contains(Environment.MachineName), "authenticated project summary");
             Check(!mcp.Sessions("project_sessions").Any(item => item["target"] == Target), "unpublished session leaked");
             a.Select(edit.Id);
             a.Publish();
             string first = mcp.Sessions("project_sessions").Single(p => p["target"] == Target)["session"];
             b.Publish();
             string second = mcp.Sessions("project_sessions").Single(p => p["target"] == Target && p["session"] != first)["session"];
+            Check(mcp.Sessions("project_sessions").Single(p => p["session"] == second)["project_status"] == "pending",
+                "delegated project choice pending");
+            Check(mcp.Sessions("project_sessions").Single(p => p["session"] == first)["summary"] == a.Summary &&
+                a.Summary.Contains("读写"), "controller and agent see the same scope");
+            Check(Failed(mixed.Call("terminal_run", new { session = first, command = "hostname" })), "project exposed SSH");
             Check(Failed(mcp.Call("project_context", new { session = second })), "read before selection");
             Check(Failed(mixed.Call("desktop_screenshot", new { session = first })), "project exposed screen");
             Check(Failed(mixed.Call("desktop_download_file", new { session = first, local_path = "x", remote_path = "y" })), "legacy transfer");
@@ -312,12 +325,104 @@ internal static class ProjectTests
         }
     }
 
+    private static void Archive(string root)
+    {
+        string file = Path.Combine(root, "收到.zip");
+        using (var stream = File.Create(file))
+        using (var zip = new ZipArchive(stream, ZipArchiveMode.Create))
+            foreach (var path in new[] { "DE_Develop/", "DE_Develop/说明.txt", "DE_Develop/src/app.cs" })
+                using (var output = zip.CreateEntry(path).Open())
+                    if (!path.EndsWith("/")) output.WriteByte(65);
+        using (var sharing = new ProjectSharing())
+        {
+            sharing.Start(new LanSubnet(), true);
+            string before = sharing.Server.Code;
+            string target = Path.Combine(root, "DE_Develop");
+            using (var plan = new ProjectArchive(file, root))
+                Check(plan.Count == 2 && plan.Target == target && plan.Bytes == 2, "ZIP preview path and count");
+            Check(sharing.Server.Code == before && sharing.Projects.Count == 0 && !Directory.Exists(target), "preview cancelled");
+            using (var plan = new ProjectArchive(file, root))
+            {
+                plan.CheckTarget(sharing);
+                plan.Extract();
+                plan.Publish(sharing);
+            }
+            Check(sharing.Server.Code != before && sharing.Projects.Single().ReadOnly &&
+                File.ReadAllText(Path.Combine(target, "src", "app.cs")) == "A", "single-root import");
+            before = sharing.Server.Code;
+            bool conflict = false;
+            using (var plan = new ProjectArchive(file, root))
+                try { plan.CheckTarget(sharing); } catch (IOException) { conflict = true; }
+            Check(conflict && sharing.Server.Code == before, "existing directory preserved");
+            foreach (string invalid in new[] { "../outside", "dir/../escape", "C:/escape", "/absolute", "dir/CON", "dir/file:ads" })
+            {
+                using (var stream = File.Create(file))
+                using (var zip = new ZipArchive(stream, ZipArchiveMode.Create)) zip.CreateEntry(invalid);
+                bool denied = false;
+                try { using (new ProjectArchive(file, root)) { } } catch (InvalidDataException) { denied = true; }
+                Check(denied && sharing.Server.Code == before, "unsafe ZIP " + invalid);
+            }
+        }
+    }
+
+    // Optional large regression. Uses synthetic files and bounded in-memory
+    // queues, without contacting a LAN host or reading an existing project.
+    private static void Migration(string root)
+    {
+        const int countFiles = 6706;
+        var block = new byte[69100];
+        new Random(1234).NextBytes(block);
+        string source = Path.Combine(root, "sample.zip"), inbox = Path.Combine(root, "inbox");
+        using (var stream = File.Create(source))
+        using (var zip = new ZipArchive(stream, ZipArchiveMode.Create))
+            for (int i = 0; i < countFiles; i++)
+                using (var entry = zip.CreateEntry("sample/src/" + (i / 100) + "/" + i + ".bin",
+                    CompressionLevel.NoCompression).Open()) entry.Write(block, 0, block.Length);
+
+        using (var toA = new BlockingCollection<byte[]>(64))
+        using (var toB = new BlockingCollection<byte[]>(64))
+        using (var client = new ProtocolTests.TestPipe(toA, toB, 30000))
+        using (var host = new ProtocolTests.TestPipe(toB, toA, 30000))
+        using (var sender = new FileTransfer(client, new object(), delegate { }, agentClient: true, agentV2: true))
+        using (var receiver = new FileTransfer(host, new object(), delegate { }, agentRoot: inbox))
+        {
+            var id = sender.StartAgentFile(true, source, "sample.zip", "", true);
+            receiver.ReadPacket(DesktopProtocol.ReadTag(host));
+            sender.ReadPacket(DesktopProtocol.ReadTag(client));
+            long length = new FileInfo(source).Length;
+            for (long offset = 0; offset < length; offset += FileTransfer.ChunkSize)
+                receiver.ReadPacket(DesktopProtocol.ReadTag(host));
+            receiver.ReadPacket(DesktopProtocol.ReadTag(host)); // EndVerified
+            sender.ReadPacket(DesktopProtocol.ReadTag(client));
+            var receipt = Json.Deserialize<Dictionary<string, object>>(Json.Serialize(sender.AgentStatus(id, 0)));
+            Check((bool)receipt["verified"] && (string)receipt["status"] == "saved", "large upload receipt");
+            Console.WriteLine("Verified one upload of {0} bytes: {1}", receipt["bytes"], receipt["sha256"]);
+        }
+        using (var sharing = new ProjectSharing())
+        using (var plan = new ProjectArchive(Path.Combine(inbox, "sample.zip"), root))
+        {
+            plan.CheckTarget(sharing);
+            Check(plan.Count == countFiles && plan.Target == Path.Combine(root, "sample"), "large preview");
+            plan.Extract();
+            plan.Publish(sharing);
+            Check(sharing.Projects.Single().ReadOnly &&
+                Directory.GetFiles(plan.Target, "*", SearchOption.AllDirectories).Length == countFiles, "large import");
+            Console.WriteLine("Imported {0} files under one read-only root.", countFiles);
+        }
+    }
+
     [STAThread]
     public static int Main(string[] args)
     {
         string root = Path.Combine(Path.GetTempPath(), "Thixis-projects-" + Guid.NewGuid().ToString("N"));
         try
         {
+            if (args.Length == 1 && args[0] == "--migration")
+            {
+                Directory.CreateDirectory(root);
+                Migration(root);
+                return 0;
+            }
             var edit = new ProjectFiles(Directory.CreateDirectory(Path.Combine(root, "项目")).FullName, false);
             var view = new ProjectFiles(Directory.CreateDirectory(Path.Combine(root, "只读")).FullName, true);
             File.WriteAllText(Path.Combine(edit.Root, "README.md"), "项目说明");
@@ -327,6 +432,7 @@ internal static class ProjectTests
             {
                 SharingModes(edit, false);
                 SharingModes(edit, true);
+                Archive(root);
                 Network(args[0], edit, new ProjectFiles(view.Root, true));
             }
             Console.WriteLine("Passed {0} project sandbox, context and collaboration checks.", count);

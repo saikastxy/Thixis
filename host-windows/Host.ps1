@@ -1,8 +1,18 @@
 ﻿#requires -Version 5.1
+param([switch]$ThixisFrame)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [Windows.Forms.Application]::EnableVisualStyles()
+if ($ThixisFrame) {
+    $hostAssembly = [Reflection.Assembly]::LoadFrom((Join-Path (Split-Path $PSScriptRoot) 'Host.exe'))
+    $hostFormType = $hostAssembly.GetType('LanDesktop.Direct.ThixisWindow', $true)
+}
+
+function New-ThixisHostWindow {
+    if ($ThixisFrame) { return [Activator]::CreateInstance($hostFormType) }
+    return [Windows.Forms.Form]::new()
+}
 . (Join-Path $PSScriptRoot 'Server.ps1')
 . (Join-Path $PSScriptRoot 'Discovery.ps1')
 
@@ -30,9 +40,9 @@ function New-Action([string]$Caption) {
     $button.Padding = [Windows.Forms.Padding]::new(7,2,7,2)
     $button.FlatStyle = 'Flat'
     $button.Cursor = [Windows.Forms.Cursors]::Hand
-    $button.FlatAppearance.BorderColor = [Drawing.Color]::FromArgb(192,217,215)
-    $button.BackColor = [Drawing.Color]::FromArgb(239,249,248)
-    $button.ForeColor = [Drawing.Color]::FromArgb(0,114,111)
+    $button.FlatAppearance.BorderColor = [Drawing.Color]::LightGray
+    $button.BackColor = [Drawing.Color]::WhiteSmoke
+    $button.ForeColor = $window.ForeColor
     if ($Caption -in @('应用并启用','进入注册表','添加账户')) {
         $button.FlatAppearance.BorderSize = 0
         $button.BackColor = [Drawing.Color]::FromArgb(0,126,122)
@@ -42,7 +52,7 @@ function New-Action([string]$Caption) {
 }
 
 function New-AccountWindow([string]$Caption) {
-    $box = [Windows.Forms.Form]::new()
+    $box = New-ThixisHostWindow
     $box.Text = "Thixis · $Caption"
     $box.BackColor = $window.BackColor
     $box.ForeColor = $window.ForeColor
@@ -55,6 +65,7 @@ function New-AccountWindow([string]$Caption) {
     $box.AutoSize = $true
     $box.AutoSizeMode = 'GrowAndShrink'
     $fields = [Windows.Forms.FlowLayoutPanel]::new()
+    $fields.Dock = 'Fill'
     $fields.Padding = [Windows.Forms.Padding]::new(18)
     $fields.FlowDirection = 'TopDown'
     $fields.WrapContents = $false
@@ -76,7 +87,7 @@ function Confirm-RegistrationAccess {
     $unlock = New-Action '进入注册表'
     $fields.Controls.Add($unlock)
     $feedback = New-TextLabel ''
-    $feedback.ForeColor = [Drawing.Color]::Firebrick
+    $feedback.ForeColor = [Drawing.Color]::Black
     $fields.Controls.Add($feedback)
     $box.AcceptButton = $unlock
     $unlock.Add_Click({
@@ -175,11 +186,11 @@ function Update-HostView {
         $endpoint = Get-ManagedEndpoint
         $status.Text = "已就绪    $($endpoint.Address):3389    ·    $($endpoint.Range.Cidr)"
         $status.Text += (Update-DesktopDiscovery $endpoint)
-        $status.ForeColor = [Drawing.Color]::FromArgb(16,110,72)
+        $status.ForeColor = [Drawing.Color]::DimGray
     } catch {
         Stop-DesktopDiscovery
         $status.Text = $_.Exception.Message
-        $status.ForeColor = [Drawing.Color]::FromArgb(145,77,13)
+        $status.ForeColor = [Drawing.Color]::Black
     }
     $certText.Text = Get-CertificateInfo
     Update-SessionList
@@ -190,10 +201,10 @@ $ownsLock = $false
 try {
     try { $ownsLock = $lock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $ownsLock = $true }
     if (!$ownsLock) { Show-Message '另一位管理员已打开被控端管理窗口。'; return }
-    $window = [Windows.Forms.Form]::new()
+    $window = New-ThixisHostWindow
     $window.Text = "Thixis · 被控端   |   $env:COMPUTERNAME"
     $window.BackColor = [Drawing.Color]::White
-    $window.ForeColor = [Drawing.Color]::FromArgb(14,53,57)
+    $window.ForeColor = [Drawing.Color]::FromArgb(35,35,35)
     $launcher = Join-Path (Split-Path $PSScriptRoot) 'Host.exe'
     if (Test-Path -LiteralPath $launcher) { $window.Icon = [Drawing.Icon]::ExtractAssociatedIcon($launcher) }
     $window.StartPosition = 'CenterScreen'

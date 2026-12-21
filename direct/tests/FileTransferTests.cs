@@ -29,12 +29,13 @@ internal static class FileTransferTests
         public readonly FileTransfer A, B;
         private volatile Exception writeError;
 
-        public Pair(string agentRoot = null)
+        public Pair(string agentRoot = null, bool trusted = false)
         {
             wireA = new ProtocolTests.TestPipe(toA, toB);
             wireB = new ProtocolTests.TestPipe(toB, toA);
-            A = new FileTransfer(wireA, new object(), ex => writeError = ex, agentClient: agentRoot != null);
-            B = new FileTransfer(wireB, new object(), ex => writeError = ex, agentRoot: agentRoot);
+            A = new FileTransfer(wireA, new object(), ex => writeError = ex, agentClient: agentRoot != null,
+                agentV2: trusted, trustedController: trusted);
+            B = new FileTransfer(wireB, new object(), ex => writeError = ex, agentRoot: agentRoot, trustedController: trusted);
         }
 
         public void ReadA() { A.ReadPacket(DesktopProtocol.ReadTag(wireA)); }
@@ -183,6 +184,48 @@ internal static class FileTransferTests
             return;
         }
         throw new Exception(message);
+    }
+
+    private static void TrustedExchange(string dir, string source, byte[] data)
+    {
+        string root = Directory.CreateDirectory(Path.Combine(dir, "trusted")).FullName;
+        const string name = "same.bin", reason = "比对文件并更新。";
+        string path = Path.Combine(root, name);
+        File.WriteAllText(path, "original");
+        using (var old = new Pair(root))
+            ExpectFailure(() => old.A.StartAgentFile(true, source, name, reason, true), "legacy digest downgrade");
+        using (var p = new Pair(root, true))
+        {
+            ExpectFailure(() => p.A.StartAgentFile(true, source, name, reason, expected: "bad"), "malformed digest");
+            Guid first = p.A.StartAgentFile(true, source, name, reason, true);
+            p.Until(() => p.A.PendingOverwrite != null);
+            var prompt = p.A.PendingOverwrite;
+            Check(prompt.OnViewer && prompt.Target == name && prompt.Summary == reason && p.B.PendingOverwrite == null,
+                "only the trusted controller sees the upload prompt");
+            p.A.ResolveOverwrite(prompt, false);
+            p.Until(() => p.A.CanSend);
+            ExpectFailure(() => p.A.AgentStatus(first, 0), "declined upload", "保留");
+            Guid bad = p.A.StartAgentFile(true, source, name, reason, expected: new string('0', 64));
+            p.Until(() => p.A.PendingOverwrite != null);
+            p.A.ResolveOverwrite(prompt, true);
+            Check(p.A.PendingOverwrite != null, "stale confirmation cannot approve the next upload");
+            p.A.ResolveOverwrite(p.A.PendingOverwrite, true);
+            p.Until(() => p.A.CanSend);
+            ExpectFailure(() => p.A.AgentStatus(bad, 0), "wrong hash accepted", "SHA-256");
+            Check(File.ReadAllText(path) == "original" && Directory.GetFiles(root).Length == 1,
+                "wrong digest preserves original and removes temporary file");
+            Guid ok = p.A.StartAgentFile(true, source, name, reason, true);
+            p.Until(() => p.A.PendingOverwrite != null);
+            p.A.ResolveOverwrite(p.A.PendingOverwrite, true);
+            p.Until(() => p.A.CanSend);
+            Check(p.A.AgentStatus(ok, 0) != null && File.ReadAllBytes(path).SequenceEqual(data), "trusted verified replacement");
+            string copy = Path.Combine(dir, "bad-copy.bin");
+            Guid badDownload = p.A.StartAgentFile(false, copy, name, "", expected: new string('f', 64));
+            p.ReadB();
+            p.Until(() => p.B.CanSend);
+            ExpectFailure(() => p.A.AgentStatus(badDownload, 0), "bad download accepted", "SHA-256");
+            Check(!File.Exists(copy), "failed download was published");
+        }
     }
 
     private static void AgentExchange(string dir, string source, byte[] data)
@@ -353,6 +396,7 @@ internal static class FileTransferTests
             Exchange(dir, source, data);
             Conflict(dir, source);
             Interrupted(dir, source);
+            TrustedExchange(dir, source, data);
             AgentExchange(dir, source, data);
             RejectBadPackets();
             Console.WriteLine("Passed {0} file transfer checks.", checks);

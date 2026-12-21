@@ -43,11 +43,18 @@ namespace LanDesktop.Direct
 
         public static void CheckGrant(List<ProjectFiles> existing, ProjectFiles grant)
         {
+            CheckGrantPath(existing, grant.Root);
+        }
+
+        internal static void CheckGrantPath(IList<ProjectFiles> existing, string root)
+        {
+            string name = Path.GetFileName(root);
+            CheckName(name);
             if (existing.Count >= 32) throw new ArgumentException("每次最多共享 32 个项目。");
             foreach (var other in existing)
-                if (String.Equals(other.Name, grant.Name, StringComparison.OrdinalIgnoreCase) ||
-                    (grant.Root + "\\").StartsWith(other.Root + "\\", StringComparison.OrdinalIgnoreCase) ||
-                    (other.Root + "\\").StartsWith(grant.Root + "\\", StringComparison.OrdinalIgnoreCase))
+                if (String.Equals(other.Name, name, StringComparison.OrdinalIgnoreCase) ||
+                    (root + "\\").StartsWith(other.Root + "\\", StringComparison.OrdinalIgnoreCase) ||
+                    (other.Root + "\\").StartsWith(root + "\\", StringComparison.OrdinalIgnoreCase))
                     throw new ArgumentException("项目不能同名或相互包含。请分别选择独立目录。");
         }
 
@@ -100,7 +107,7 @@ namespace LanDesktop.Direct
             catch { handle.Dispose(); throw; }
         }
 
-        private sealed class Scope : IDisposable
+        internal sealed class Scope : IDisposable
         {
             private readonly Stack<SafeFileHandle> handles = new Stack<SafeFileHandle>();
             public string Folder { get; private set; }

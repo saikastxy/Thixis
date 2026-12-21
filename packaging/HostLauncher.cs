@@ -65,7 +65,7 @@ internal static class HostLauncher
             string powershell = Path.Combine(Environment.SystemDirectory,
                 @"WindowsPowerShell\v1.0\powershell.exe");
             ProcessStartInfo start = new ProcessStartInfo(powershell);
-            start.Arguments = "-NoLogo -NoProfile -NonInteractive -STA -ExecutionPolicy RemoteSigned -File \"" + script + "\"";
+            start.Arguments = "-NoLogo -NoProfile -NonInteractive -STA -ExecutionPolicy RemoteSigned -File \"" + script + "\" -ThixisFrame";
             start.UseShellExecute = false;
             start.CreateNoWindow = true;
             start.RedirectStandardError = true;

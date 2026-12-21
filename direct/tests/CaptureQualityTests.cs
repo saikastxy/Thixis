@@ -49,6 +49,71 @@ internal static class CaptureQualityTests
         }
     }
 
+    [DllImport("user32.dll")]
+    private static extern IntPtr CreateCursor(IntPtr instance, int hotX, int hotY, int width, int height,
+        byte[] andMask, byte[] xorMask);
+    [DllImport("user32.dll")]
+    private static extern bool DestroyCursor(IntPtr cursor);
+
+    private static void PointerSampling()
+    {
+        byte[] black = { 35, 51, 93, 0, 255, 0, 255, 255, 64, 64, 64, 0, 64, 64, 64, 0 };
+        byte[] white = { 162, 178, 220, 255, 0, 255, 0, 0, 191, 191, 191, 0, 191, 191, 191, 0 };
+        byte[] grey = { 99, 115, 157, 255, 127, 128, 127, 0, 192, 192, 192, 0, 128, 128, 128, 0 };
+        DesktopCapture.DecodePointerAlpha(black, white, grey);
+        Check(black.SequenceEqual(new byte[] { 35, 51, 93, 128, 255, 0, 255, 0, 64, 64, 64, 0, 64, 64, 64, 128 }),
+            "Distinguish premultiplied alpha edges from coloured and grey XOR pixels");
+
+        // An offscreen monochrome cursor with transparent, inverted, black and
+        // white pixels. Never install it or read the actual desktop.
+        Size size = System.Windows.Forms.SystemInformation.CursorSize;
+        int stride = (size.Width + 15) / 16 * 2;
+        byte[] andMask = Enumerable.Repeat((byte)255, stride * size.Height).ToArray();
+        byte[] xorMask = new byte[andMask.Length];
+        for (int i = 0; i < andMask.Length; i += stride)
+        {
+            andMask[i] = 0xcf;
+            xorMask[i] = 0x50;
+        }
+        IntPtr handle = CreateCursor(IntPtr.Zero, 2, 3, size.Width, size.Height, andMask, xorMask);
+        Check(handle != IntPtr.Zero, "Create an offscreen test cursor");
+        try
+        {
+            using (var capture = new DesktopCapture())
+            {
+                Rectangle screen = new Rectangle(-1920, 10, 1920, 1080);
+                Point edge = new Point(screen.Right - 1, screen.Bottom - 1);
+                DesktopPointer first = capture.PointerAt(screen, screen.Location, handle, IntPtr.Zero, 0);
+                PointerShape shape = first.Shape;
+                Check(shape != null && first.X == 0 && first.Y == 0 && first.ScreenWidth == screen.Width &&
+                    first.ScreenHeight == screen.Height, "First cursor position is relative to the primary screen");
+                Check(shape.Width <= DesktopProtocol.MaxPointerSize && shape.Height <= DesktopProtocol.MaxPointerSize &&
+                    shape.Pixels.Length == shape.Width * shape.Height * 4, "Cursor dimensions respect wire limits");
+                if (Math.Max(size.Width, size.Height) <= DesktopProtocol.MaxPointerSize)
+                {
+                    Check(shape.Width == size.Width && shape.Height == size.Height && shape.HotX == 2 && shape.HotY == 3,
+                        "Keep native hotspot and halve the monochrome mask height");
+                    Check(shape.Pixels.Take(16).SequenceEqual(new byte[] { 0, 0, 0, 0, 255, 255, 255, 0,
+                        0, 0, 0, 255, 255, 255, 255, 255 }), "Preserve all four monochrome cursor operations");
+                }
+                DesktopPointer moved = capture.PointerAt(screen, edge, handle, IntPtr.Zero, 1);
+                Check(moved.Shape == shape && moved.X == 1919 && moved.Y == 1079, "Movement reuses the shape");
+                long later = Stopwatch.Frequency;
+                Check(capture.PointerAt(screen, edge, handle, IntPtr.Zero, later).Shape == shape,
+                    "A periodic handle check does not retransmit identical pixels");
+                DesktopPointer changed = capture.PointerAt(screen, edge, System.Windows.Forms.Cursors.Arrow.Handle,
+                    IntPtr.Zero, later);
+                Check(changed.Shape != null && changed.Shape != shape,
+                    "A changed cursor updates immediately at an unchanged location");
+                DesktopPointer hidden = capture.PointerAt(screen, edge, IntPtr.Zero, IntPtr.Zero, later);
+                Check(hidden.Shape == null && hidden.X == 0 && hidden.Y == 0 &&
+                    capture.PointerAt(screen, Point.Empty, handle, IntPtr.Zero, later).Shape == null,
+                    "Suppressed and offscreen cursors explicitly clear the overlay");
+            }
+        }
+        finally { DestroyCursor(handle); }
+    }
+
     // Walk the encoder's marker table to verify full-resolution chroma sampling.
     // A default 4:2:0 JPEG blends neighbouring single-pixel red and teal strokes.
     private static bool HasFullChroma(byte[] jpeg)
@@ -131,7 +196,9 @@ internal static class CaptureQualityTests
                 Check(capture.EncodeChangedFrame(jpeg, pixels, 48, tall, 6 * second), "Single pixel change was lost");
                 Check(!capture.EncodeChangedFrame(jpeg, pixels, 48, tall, 7 * second), "Changed frame did not become the new baseline");
                 Check(capture.EncodeChangedFrame(jpeg, pixels, 96, wide, 8 * second), "Geometry change was lost");
-                Marshal.WriteByte(pixels, 3, 160);
+                byte[] scroll = new byte[bytes];
+                new Random(22).NextBytes(scroll);
+                Marshal.Copy(scroll, 0, pixels, bytes);
                 long moved = 8 * second + second / 60;
                 Check(capture.EncodeChangedFrame(jpeg, pixels, 96, wide, moved, true) && HasFullChroma(jpeg.ToArray()),
                     "Motion frame keeps 4:4:4 on a slow link");
@@ -139,12 +206,59 @@ internal static class CaptureQualityTests
                 Check(capture.FastScale(moved + second / 10) &&
                     !capture.EncodeChangedFrame(jpeg, pixels, 96, wide, moved + second / 10),
                     "No extra frame during the brief motion pause");
+                Marshal.WriteByte(pixels, 3, (byte)(scroll[3] ^ 255));
+                Check(capture.EncodeChangedFrame(jpeg, pixels, 96, wide, moved + second / 8, true),
+                    "Small changes during motion still arrive");
                 long settled = moved + second / 5;
                 Check(!capture.FastScale(settled) && capture.EncodeChangedFrame(jpeg, pixels, 96, wide, settled, true) &&
                     !preview.SequenceEqual(jpeg.ToArray()),
-                    "An unchanged final frame is refined even when the link was slow");
+                    "Small changes do not delay refinement on a slow link");
                 Check(!capture.EncodeChangedFrame(jpeg, pixels, 96, wide, settled + second),
                     "Only one refinement is sent");
+            }
+        }
+        finally { Marshal.FreeHGlobal(pixels); }
+    }
+
+    private static void PointerOnlyMotion()
+    {
+        const int width = 1920, height = 1080, stride = width * 3;
+        IntPtr pixels = Marshal.AllocHGlobal(stride * height);
+        try
+        {
+            byte[] row = new byte[stride];
+            for (int i = 0; i < row.Length; i++) row[i] = (byte)((i / 3 % 2) * 220);
+            for (int y = 0; y < height; y++) Marshal.Copy(row, 0, IntPtr.Add(pixels, y * stride), stride);
+            using (var source = new Bitmap(width, height, stride, PixelFormat.Format24bppRgb, pixels))
+            using (var capture = new DesktopCapture())
+            using (var jpeg = new MemoryStream())
+            using (var wire = new MemoryStream())
+            {
+                long second = Stopwatch.Frequency;
+                Check(capture.EncodeChangedFrame(jpeg, pixels, stride, source, 0), "initial 1080p background");
+                byte[] original = jpeg.ToArray();
+                var screen = new Rectangle(Point.Empty, source.Size);
+                IntPtr arrow = System.Windows.Forms.Cursors.Arrow.Handle;
+                DesktopPointer pointer = capture.PointerAt(screen, Point.Empty, arrow, IntPtr.Zero, 0);
+                DesktopProtocol.WritePointer(wire, pointer, null);
+                long initialBytes = wire.Length;
+                jpeg.SetLength(0);
+                for (int i = 1; i <= 90; i++)
+                {
+                    long now = i * second / 90;
+                    DesktopPointer moved = capture.PointerAt(screen, new Point(i * 20, i * 10), arrow, IntPtr.Zero, now);
+                    DesktopProtocol.WritePointer(wire, moved, pointer);
+                    pointer = moved;
+                    Check(!capture.FastScale(now) && !capture.EncodeChangedFrame(jpeg, pixels, stride, source, now, true),
+                        "Pointer-only movement must not trigger JPEG encoding or fast scaling");
+                }
+                Check(jpeg.Length == 0 && wire.Length - initialBytes == 900, "90 moves send only 900 protocol bytes");
+                for (int y = 40; y < 70; y++) Marshal.WriteByte(pixels, y * stride + 100 * 3, 255);
+                Check(capture.EncodeChangedFrame(jpeg, pixels, stride, source, second + 1, true), "hover change");
+                for (int y = 40; y < 70; y++) Marshal.WriteByte(pixels, y * stride + 100 * 3, 0);
+                Check(capture.EncodeChangedFrame(jpeg, pixels, stride, source, second + second / 90, true) &&
+                    !capture.FastScale(second + second / 90) && original.SequenceEqual(jpeg.ToArray()),
+                    "Rapid hover changes on a slow link preserve the exact still-image quality");
             }
         }
         finally { Marshal.FreeHGlobal(pixels); }
@@ -154,6 +268,8 @@ internal static class CaptureQualityTests
     {
         CaptureSizes();
         MousePixels();
+        PointerSampling();
+        PointerOnlyMotion();
         UnchangedFrames();
         using (DesktopJpegEncoder encoder = new DesktopJpegEncoder())
         {

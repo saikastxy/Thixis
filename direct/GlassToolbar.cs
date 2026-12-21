@@ -8,7 +8,7 @@ using LanDesktop.Direct;
 
 namespace LanDesktop.Controller
 {
-    internal enum GlassAction { None, Fold, Disconnect, ResetInput, Clipboard, Files, Terminal, Pixels, Status }
+    internal enum GlassAction { None, Fold, Pixels, Performance, Terminal, Files, Clipboard, ResetInput, Disconnect, Status }
 
     // The glass is composited after the frame; it never becomes part of the
     // decoded desktop or its input coordinate system.
@@ -36,7 +36,7 @@ namespace LanDesktop.Controller
         private readonly Font caption = new Font("Microsoft YaHei UI", 9.5f);
         private Item hovered, held;
         private MouseButtons heldButton;
-        private bool connected, files, offer, ended, bottom, labels;
+        private bool connected, files, offer, ended, onLeft, performance;
         private string state = "正在连接被控端…";
         private float scale;
         internal bool Folded { get; private set; }
@@ -51,18 +51,35 @@ namespace LanDesktop.Controller
                 delay.Stop();
                 if (hovered == null || Holding || !surface.Visible || !surface.IsHandleCreated) return;
                 Rectangle box = hovered.Bounds;
-                int y = box.Top < surface.Height / 2 ? box.Bottom + 5 : box.Top - (int)(44 * scale);
-                hint.Show(Description(hovered.Action), surface, Math.Max(0, Math.Min(box.Left,
-                    surface.ClientSize.Width - (int)(220 * scale))), y, 3800);
+                string text = Description(hovered.Action);
+                Size size = TextRenderer.MeasureText(text, caption);
+                int gap = (int)(8 * scale);
+                int x = onLeft ? box.Right + gap : box.Left - size.Width - 2 * gap;
+                int y = box.Top + (box.Height - size.Height - gap) / 2;
+                if (hovered.Action == GlassAction.Status) { x = box.Left; y = box.Top - size.Height - 2 * gap; }
+                hint.Show(text, surface, Math.Max(0, Math.Min(x, surface.ClientSize.Width - size.Width - gap)),
+                    Math.Max(0, y), 3800);
             };
         }
 
-        public void Update(string text, bool approved, bool hasFiles, bool pending, bool stopped)
+        public void Update(string text, bool approved, bool hasFiles, bool pending, bool stopped, bool hasPerformance = false)
         {
-            if (text == state && connected == approved && files == hasFiles && offer == pending && ended == stopped)
-                return;
+            if (connected == approved && files == hasFiles && offer == pending && ended == stopped &&
+                performance == hasPerformance)
+            {
+                if (text == state) return;
+                if (connected && !surface.FrameBounds.IsEmpty)
+                {
+                    // The FPS counter changes without affecting the toolbar layout.
+                    state = text;
+                    Rectangle status = BoundsOf(GlassAction.Status);
+                    if (!status.IsEmpty) surface.Invalidate(status);
+                    return;
+                }
+            }
             state = text;
             connected = approved;
+            performance = hasPerformance;
             files = hasFiles;
             offer = pending;
             ended = stopped;
@@ -71,39 +88,51 @@ namespace LanDesktop.Controller
             surface.Invalidate();
         }
 
+        private bool ShowButton(GlassAction action)
+        {
+            if (!connected) return action == GlassAction.Disconnect || action == GlassAction.Clipboard;
+            if (Folded) return action == GlassAction.Fold || action == GlassAction.ResetInput;
+            if (action == GlassAction.Performance) return performance;
+            return action != GlassAction.Files || files;
+        }
+
         public void Refit()
         {
             Rectangle view = Rectangle.Intersect(surface.FrameBounds, surface.ClientRectangle);
-            if (view.Width < 320 || view.Height < 110) view = surface.ClientRectangle;
+            if (view.Width < 140 || view.Height < 80) view = surface.ClientRectangle;
             for (int i = 1; i < items.Length; i++) items[i].Bounds = Rectangle.Empty;
-            if (view.Width < 140 || view.Height < 80) return;
+            if (view.Width < 140 || view.Height < 80) { Hover(null); return; }
 
-            scale = Math.Min(surface.DeviceDpi / 96f, Math.Min(view.Width / 380f, view.Height / 116f));
-            int gap = Math.Max(3, (int)(8 * scale));
-            int margin = (int)(15 * scale), height = (int)Math.Round(42 * scale);
-            labels = view.Width >= 840 * scale && scale >= .95f;
-            int x = view.Right - margin;
-            int y = bottom ? view.Bottom - margin - height : view.Top + margin;
+            // Center the visible buttons as one column, independent of the FPS readout.
+            int count = 0;
+            for (int i = 1; i < (int)GlassAction.Status; i++)
+                if (ShowButton(items[i].Action)) count++;
+            const int buttonHeight = 40, spacing = 6, endPadding = 21;
+            float columnHeight = count * buttonHeight + (count - 1) * spacing + 2 * endPadding;
+            float dpi = surface.DeviceDpi / 96f;
+            scale = Math.Min(dpi, Math.Min(view.Width / 180f, view.Height / columnHeight));
+            int gap = Math.Max(1, (int)(spacing * scale));
+            int height = (int)Math.Round(buttonHeight * scale);
+            bool labels = !Folded && view.Width >= 840 * dpi && scale >= .95f * dpi;
+            int width = labels ? (int)(106 * dpi) : height;
+            int x = onLeft ? view.Left + gap : view.Right - gap - width;
+            int y = view.Top + (view.Height - count * height - (count - 1) * gap) / 2;
             for (int i = 1; i < (int)GlassAction.Status; i++)
             {
                 Item item = items[i];
-                if (item.Action == GlassAction.Fold && !connected) continue;
-                if (Folded && item.Action != GlassAction.Fold && item.Action != GlassAction.ResetInput) continue;
-                if (!connected && item.Action != GlassAction.Disconnect && item.Action != GlassAction.Clipboard) continue;
-                if (item.Action == GlassAction.Files && !files) continue;
-                int width = height;
-                if (labels && !Folded && item.Action != GlassAction.Fold)
-                    width = (int)((item.Action == GlassAction.ResetInput ? 118 : item.Action == GlassAction.Clipboard ? 101 : 90) * scale);
-                x -= width;
+                if (!ShowButton(item.Action)) continue;
                 item.Bounds = new Rectangle(x, y, width, height);
-                x -= gap;
+                y += height + gap;
             }
             if (connected && !Folded && !surface.FrameBounds.IsEmpty)
             {
-                int heightInfo = (int)(34 * scale);
-                int w = Math.Min((int)(313 * scale), view.Width - 2 * margin);
-                items[(int)GlassAction.Status].Bounds = new Rectangle(view.Left + margin,
-                    bottom ? view.Top + margin : view.Bottom - margin - heightInfo, w, heightInfo);
+                int margin = (int)(12 * scale);
+                int heightInfo = Math.Min((int)(34 * dpi), view.Height / 4);
+                int w = Math.Min((int)(313 * dpi), view.Width - 2 * margin - width - gap);
+                int top = view.Bottom - margin - heightInfo;
+                int left = view.Left + margin;
+                if (onLeft && top < y) left += width + gap;
+                items[(int)GlassAction.Status].Bounds = new Rectangle(left, top, w, heightInfo);
             }
             if (hovered != null && hovered.Bounds.IsEmpty) Hover(null);
         }
@@ -125,7 +154,9 @@ namespace LanDesktop.Controller
         {
             switch (action)
             {
+                case GlassAction.Fold: return "收起";
                 case GlassAction.Pixels: return surface.OriginalPixels ? "适应" : "100%";
+                case GlassAction.Performance: return "性能";
                 case GlassAction.Terminal: return "终端";
                 case GlassAction.Files: return offer ? "待收" : "文件";
                 case GlassAction.Clipboard: return "剪贴板";
@@ -140,13 +171,14 @@ namespace LanDesktop.Controller
             switch (action)
             {
                 case GlassAction.Pixels: return surface.OriginalPixels ? "适应窗口" : "原始像素 100%";
+                case GlassAction.Performance: return "被控端性能";
                 case GlassAction.Terminal: return "远程终端";
                 case GlassAction.Files: return offer ? "文件传输 · 有文件待接收" : "文件传输";
                 case GlassAction.Clipboard: return "远程剪贴板";
                 case GlassAction.ResetInput: return "重置键鼠 · Ctrl + Shift + F12";
                 case GlassAction.Disconnect: return ended ? "关闭窗口" : "断开连接";
                 case GlassAction.Fold: return (Folded ? "展开工具" : "收起工具") +
-                    (bottom ? " · 右键移到右上角" : " · 右键移到右下角");
+                    (onLeft ? " · 右键移到右侧" : " · 右键移到左侧");
                 case GlassAction.Status: return state + "\n点击收起工具";
                 default: return "";
             }
@@ -157,12 +189,13 @@ namespace LanDesktop.Controller
             switch (action)
             {
                 case GlassAction.Pixels: return surface.OriginalPixels ? Glyph.Fit : Glyph.Zoom;
+                case GlassAction.Performance: return Glyph.Performance;
                 case GlassAction.Terminal: return Glyph.Terminal;
                 case GlassAction.Files: return Glyph.Folder;
                 case GlassAction.Clipboard: return Glyph.Clipboard;
                 case GlassAction.ResetInput: return Glyph.Refresh;
                 case GlassAction.Disconnect: return Glyph.Power;
-                case GlassAction.Fold: return Folded ? Glyph.Expand : Glyph.Collapse;
+                case GlassAction.Fold: return Folded != onLeft ? Glyph.Expand : Glyph.Collapse;
                 default: return Glyph.Info;
             }
         }
@@ -223,7 +256,7 @@ namespace LanDesktop.Controller
             {
                 if (e.Button == MouseButtons.Right && action == GlassAction.Fold)
                 {
-                    bottom = !bottom;
+                    onLeft = !onLeft;
                     Refit();
                     surface.Invalidate();
                 }
@@ -250,17 +283,30 @@ namespace LanDesktop.Controller
             else invoke(action);
         }
 
-        public void Paint(Graphics g, Bitmap frame)
+        public void Paint(Graphics g, Bitmap frame, Rectangle? damage = null)
         {
             if (frame == null)
             {
                 int center = surface.ClientSize.Height / 2;
                 float side = 46 * scale;
-                Art.Mark(g, (surface.Width - side) / 2, center - side, side, Thixis.Ink);
-                TextRenderer.DrawText(g, state, surface.Font, new Rectangle(24, center + 12,
-                    Math.Max(1, surface.ClientSize.Width - 48), Math.Max(1, center - 25)), Thixis.Ink,
+                int inset = BoundsOf(GlassAction.Disconnect).Width + (int)(16 * scale);
+                float x = (surface.Width - side) / 2, y = center - side / 2;
+                float edge = Math.Max(inset, surface.Width / 2f - 216 * scale);
+                Thixis.DotMatrix(g, edge, x - 18 * scale, y, 5, scale);
+                Thixis.DotMatrix(g, x + side + 18 * scale, surface.Width - edge, y, 5, scale);
+                Art.Mark(g, x, center - side, side, Thixis.Ink, Thixis.Teal);
+                TextRenderer.DrawText(g, state, surface.Font, new Rectangle(inset, center + 12,
+                    Math.Max(1, surface.ClientSize.Width - 2 * inset), Math.Max(1, center - 25)), Thixis.Ink,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
             }
+            // Include the drop shadows. A pointer-only repaint away from the
+            // toolbar does not need to lock the desktop or evaluate any lenses.
+            Rectangle clip = damage ?? surface.ClientRectangle;
+            int margin = 1 + (int)Math.Ceiling(5 * scale);
+            clip.Inflate(margin, margin);
+            int first = 1;
+            while (first < items.Length && (items[first].Bounds.IsEmpty || !clip.IntersectsWith(items[first].Bounds))) first++;
+            if (first == items.Length) return;
             BitmapData data = null;
             try
             {
@@ -270,7 +316,7 @@ namespace LanDesktop.Controller
                         frame.PixelFormat : PixelFormat.Format24bppRgb;
                     data = frame.LockBits(new Rectangle(Point.Empty, frame.Size), ImageLockMode.ReadOnly, format);
                 }
-                DrawItems(g, data);
+                DrawItems(g, data, clip, first);
             }
             finally { if (data != null) frame.UnlockBits(data); }
         }
@@ -287,15 +333,15 @@ namespace LanDesktop.Controller
             }
         }
 
-        private void DrawItems(Graphics g, BitmapData frame)
+        private void DrawItems(Graphics g, BitmapData frame, Rectangle clip, int first)
         {
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-            for (int i = 1; i < items.Length; i++)
+            for (int i = first; i < items.Length; i++)
             {
                 Item item = items[i];
                 Rectangle r = item.Bounds;
-                if (r.IsEmpty) continue;
+                if (r.IsEmpty || !clip.IntersectsWith(r)) continue;
                 if (item.Lens == null || item.Lens.Size != r.Size)
                 {
                     if (item.Lens != null) item.Lens.Dispose();
@@ -303,17 +349,17 @@ namespace LanDesktop.Controller
                 }
                 float hot = item.Hover.Value, down = item.Press.Value;
                 bool danger = item.Action == GlassAction.Disconnect;
-                Color wash = danger ? Color.FromArgb(255, 242, 241) : Color.FromArgb(239, 255, 252);
-                for (int k = 1; k <= 4; k++)
+                Color wash = danger ? Color.FromArgb(255, 242, 241) : Art.Gray(250);
+                for (int k = 1; k <= 3; k++)
                 {
                     RectangleF halo = RectangleF.Inflate(r, k * scale, k * scale);
-                    halo.Offset(0, (2 + hot) * scale);
-                    Art.Tile(g, halo, halo.Height / 2, Color.FromArgb(19 - k * 4, 3, 40, 47), Color.Transparent, 0);
+                    halo.Offset(0, (1 + hot) * scale);
+                    Art.Tile(g, halo, halo.Height / 2, Color.FromArgb(9 - k * 2, Color.Black), Color.Transparent, 0);
                 }
                 item.Lens.Draw(g, frame, surface.FrameBounds, r, wash, hot, down);
                 Art.Tile(g, RectangleF.Inflate(r, -.6f, -.6f), r.Height / 2f, Color.Transparent,
-                    Color.FromArgb((int)(149 + 96 * hot), Color.White), 1.15f * scale);
-                Color ink = danger ? Color.FromArgb(141, 21, 38) : Color.FromArgb(5, 50, 52);
+                    Color.FromArgb((int)(115 + 96 * hot), Color.White), 1.15f * scale);
+                Color ink = Art.Gray(16);
                 if (item.Action == GlassAction.Status)
                 {
                     Rectangle line = Rectangle.Inflate(r, -(int)(13 * scale), 0);
@@ -323,7 +369,8 @@ namespace LanDesktop.Controller
                 float size = (21 + hot * 2 - down * 4) * scale;
                 float cx = r.X + (r.Width == r.Height ? r.Width * .5f : 23 * scale);
                 float cy = r.Y + r.Height / 2f;
-                Art.Icon(g, Symbol(item.Action), cx - size / 2, cy - size / 2, size, ink);
+                Art.Icon(g, Symbol(item.Action), cx - size / 2, cy - size / 2, size,
+                    danger ? Color.FromArgb(105, 8, 23) : ink);
                 if (r.Width != r.Height)
                 {
                     var line = Rectangle.FromLTRB(r.X + (int)(37 * scale), r.Y, r.Right - (int)(7 * scale), r.Bottom);
@@ -333,7 +380,7 @@ namespace LanDesktop.Controller
                 {
                     float d = 11 * scale;
                     Art.Tile(g, new RectangleF(r.Right - 1.4f * d, r.Y, d, d), d / 2,
-                        Color.FromArgb(238, 83, 47), Color.White, 1.6f * scale);
+                        Art.LightTeal, Color.White, 1.6f * scale);
                 }
             }
         }

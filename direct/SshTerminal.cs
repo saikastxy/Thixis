@@ -20,6 +20,8 @@ namespace LanDesktop.Controller
         private readonly Label status = new Label();
         private readonly Button launch = new AcrylicButton { Primary = true, Text = "打开终端", AutoSize = true };
         private readonly Button copy = new AcrylicButton { Text = "复制验证命令", AutoSize = true };
+        private readonly Button publish = new AcrylicButton { Text = "供 Agent 使用", AutoSize = true };
+        private SshAgentSession agent;
         private readonly Timer monitor = new Timer { Interval = 500 };
         private Process process;
 
@@ -31,14 +33,14 @@ namespace LanDesktop.Controller
             Font = new Font("Microsoft YaHei UI", 10F);
             AutoScaleDimensions = new SizeF(96F, 96F);
             AutoScaleMode = AutoScaleMode.Dpi;
-            ClientSize = new Size(535, 345);
+            ClientSize = new Size(605, 430);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             StartPosition = FormStartPosition.CenterParent;
             MaximizeBox = MinimizeBox = false;
             ShowInTaskbar = false;
 
             var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1,
-                Padding = new Padding(21), RowCount = 7 };
+                Padding = new Padding(21), RowCount = 8 };
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             for (int row = 0; row < layout.RowCount; row++)
                 layout.RowStyles.Add(row == 4 ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.AutoSize));
@@ -61,12 +63,14 @@ namespace LanDesktop.Controller
             layout.Controls.Add(status, 0, 5);
             var buttons = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, Margin = new Padding(0) };
             var guide = new AcrylicButton { Text = "公钥配置指南", AutoSize = true };
-            buttons.Controls.AddRange(new Control[] { launch, copy, guide });
-            layout.Controls.Add(buttons, 0, 6);
+            buttons.Controls.AddRange(new Control[] { launch, copy, guide, publish });
+            layout.Controls.Add(Note("「供 Agent 使用」允许此 Windows 会话的 Agent 以该账号运行命令。关闭窗口或点击停止即可撤销。"), 0, 6);
+            layout.Controls.Add(buttons, 0, 7);
 
             account.TextChanged += delegate { UpdatePreview(); };
             launch.Click += delegate { Connect(false); };
             copy.Click += delegate { Connect(true); };
+            publish.Click += delegate { ToggleAgent(); };
             guide.Click += delegate { OpenGuide(); };
             monitor.Tick += delegate { CheckExit(); };
             AcceptButton = launch;
@@ -78,7 +82,7 @@ namespace LanDesktop.Controller
             return new Label { Text = value, AutoSize = true, Dock = DockStyle.Fill, Margin = new Padding(3, 5, 3, 4) };
         }
 
-        internal static string Arguments(uint target, string account, bool batch)
+        internal static string Arguments(uint target, string account, bool batch, string remoteCommand = null)
         {
             if (Ipv4.PrivatePrefix(target) == 0) throw new ArgumentException("需要局域网私有地址。");
             string user = (account ?? "").Trim(' ');
@@ -87,7 +91,66 @@ namespace LanDesktop.Controller
             string options = "-F none -p 22 -a -x -o ClearAllForwardings=yes -o ConnectTimeout=10 -o HostKeyAlgorithms=ssh-ed25519 ";
             options += batch ? "-T -o StrictHostKeyChecking=yes -o BatchMode=yes -o PreferredAuthentications=publickey " :
                 "-o StrictHostKeyChecking=ask ";
-            return options + "-l " + user + " " + Ipv4.Format(target) + (batch ? " whoami" : "");
+            string login = options + "-l " + user + " " + Ipv4.Format(target);
+            if (!batch) return login;
+            if (remoteCommand == null) return login + " whoami";
+            // One Windows argv element after the fixed SSH destination. No local shell.
+            var quoted = new System.Text.StringBuilder(login).Append(" \"");
+            int slashes = 0;
+            foreach (char c in remoteCommand)
+            {
+                if (c == '\\') { slashes++; continue; }
+                quoted.Append('\\', c == '"' ? slashes * 2 + 1 : slashes).Append(c);
+                slashes = 0;
+            }
+            return quoted.Append('\\', slashes * 2).Append('"').ToString();
+        }
+
+        private static string SshPath()
+        {
+            string system = Environment.Is64BitOperatingSystem && !Environment.Is64BitProcess ?
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Sysnative") : Environment.SystemDirectory;
+            string ssh = Path.Combine(system, "OpenSSH", "ssh.exe");
+            if (!File.Exists(ssh)) throw new FileNotFoundException("请在控制端的 Windows 可选功能中安装 OpenSSH 客户端。");
+            return ssh;
+        }
+
+        private async void ToggleAgent()
+        {
+            if (agent != null)
+            {
+                agent.Dispose();
+                agent = null;
+                publish.Text = "供 Agent 使用";
+                account.Enabled = true;
+                status.Text = "已撤销 Agent 的终端授权。";
+                return;
+            }
+            string user = account.Text.Trim(' ');
+            publish.Enabled = account.Enabled = false;
+            status.Text = "正在通过 SSH 核对主机和公钥登录…";
+            var session = new SshAgentSession(Ipv4.Format(target), user, delegate(string remoteCommand) {
+                if (!NetworkSnapshot.Read().CanConnect(target))
+                    throw new IOException("被控端当前不在直连私有网段内。");
+                return new ProcessStartInfo(SshPath(), Arguments(target, user, true, remoteCommand));
+            });
+            agent = session;
+            try
+            {
+                string summary = await System.Threading.Tasks.Task.Run(() => session.VerifyAndPublish());
+                if (IsDisposed) return;
+                status.Text = summary;
+                publish.Text = "停止 Agent 使用";
+            }
+            catch (Exception ex)
+            {
+                session.Dispose();
+                agent = null;
+                if (IsDisposed) return;
+                account.Enabled = true;
+                status.Text = ex.GetBaseException().Message;
+            }
+            finally { if (!IsDisposed) publish.Enabled = true; }
         }
 
         private void UpdatePreview()
@@ -105,6 +168,7 @@ namespace LanDesktop.Controller
                 status.Text = account.Text.Length == 0 ? "请输入允许登录 SSH 的被控端账号。" : ex.Message;
             }
             launch.Enabled = copy.Enabled && process == null;
+            publish.Enabled = copy.Enabled;
         }
 
         private void Connect(bool copyCommand)
@@ -120,10 +184,7 @@ namespace LanDesktop.Controller
                     status.Text = "已复制验证命令。验证成功后，可将末尾的 whoami 换成需要在被控端执行的命令。";
                     return;
                 }
-                string system = Environment.Is64BitOperatingSystem && !Environment.Is64BitProcess ?
-                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Sysnative") : Environment.SystemDirectory;
-                string ssh = Path.Combine(system, "OpenSSH", "ssh.exe");
-                if (!File.Exists(ssh)) throw new FileNotFoundException("请在控制端的 Windows 可选功能中安装 OpenSSH 客户端。");
+                string ssh = SshPath();
                 process = Process.Start(new ProcessStartInfo(ssh, args) { UseShellExecute = false, CreateNoWindow = false });
                 if (process == null) throw new InvalidOperationException("Windows 未能启动 SSH 终端。");
                 launch.Enabled = false;
@@ -172,6 +233,7 @@ namespace LanDesktop.Controller
             if (disposing)
             {
                 monitor.Dispose();
+                if (agent != null) agent.Dispose();
                 if (process != null) process.Dispose();
             }
             base.Dispose(disposing);

@@ -25,6 +25,15 @@ namespace LanDesktop.Direct
             if (Changed != null) Changed();
         }
 
+        public void AddFolder(string path)
+        {
+            var grant = new ProjectFiles(path, true);
+            var grants = new List<ProjectFiles>(Projects);
+            ProjectFiles.CheckGrant(grants, grant);
+            grants.Add(grant);
+            SetProjects(grants);
+        }
+
         public void SetProjects(List<ProjectFiles> next)
         {
             var snapshot = next.ToArray();

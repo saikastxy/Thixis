@@ -39,7 +39,7 @@ internal static class ThixisIcon
                     g.SmoothingMode = SmoothingMode.AntiAlias;
                     g.PixelOffsetMode = PixelOffsetMode.Half;
                     Art.Tile(g, new RectangleF(0, 0, size, size), size * .2f,
-                        Color.FromArgb(166, 219, 211), Color.Transparent, 0);
+                        Art.Gray(230), Color.Transparent, 0);
                     int inset = size == 16 ? 1 : size / 8;
                     Art.Mark(g, inset, inset, size - 2 * inset);
                 }

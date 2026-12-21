@@ -131,11 +131,8 @@ func TestClipboardRecopyExistingInvitationAndSuppressEcho(t *testing.T) {
 	route := func() bool { return true }
 	server := startTestClipboard(t, serverSocket, true, 5*time.Second, route)
 	client := startTestClipboard(t, clientSocket, false, 5*time.Second, route)
-	if awaitClipboardValue(t, server.prompt) != awaitClipboardValue(t, client.prompt) {
-		t.Fatal("clipboard session code mismatch")
-	}
+	awaitClipboardValue(t, server.prompt)
 	server.answer <- true
-	client.answer <- true
 	a, b := awaitClipboardValue(t, server.result), awaitClipboardValue(t, client.result)
 	if a.err != nil || b.err != nil {
 		t.Fatalf("clipboard pairing failed: %v, %v", a.err, b.err)

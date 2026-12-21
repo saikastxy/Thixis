@@ -135,15 +135,15 @@ namespace LanDesktop.Direct
 
     internal sealed class DesktopCapture : IDisposable
     {
-        private readonly DesktopJpegEncoder encoder = new DesktopJpegEncoder();
+        private DesktopJpegEncoder encoder;
         private Bitmap frame;
         private IntPtr memoryDc, dib, originalBitmap, pixels;
         private int stride;
         private IntPtr previousPixels;
         private int previousLength;
         private Size previousSize;
-        private long lastEncodedAt;
-        private bool needsDetail;
+        private long lastEncodedAt, lastMotionAt;
+        private bool needsDetail, separatePointer;
         private static readonly long DetailDelay = Stopwatch.Frequency / 5;
         private static readonly long RefreshInterval = 5 * Stopwatch.Frequency;
 
@@ -200,7 +200,22 @@ namespace LanDesktop.Direct
         {
             public int IsIcon, HotX, HotY;
             public IntPtr Mask, Color;
+
+            public void Release()
+            {
+                if (Mask != IntPtr.Zero) DeleteObject(Mask);
+                if (Color != IntPtr.Zero) DeleteObject(Color);
+            }
         }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BitmapMetrics
+        {
+            public int Type, Width, Height, WidthBytes;
+            public ushort Planes, BitsPixel;
+            public IntPtr Bits;
+        }
+        [DllImport("gdi32.dll", EntryPoint = "GetObjectW", ExactSpelling = true)]
+        private static extern int GetBitmapMetrics(IntPtr bitmap, int size, out BitmapMetrics metrics);
         [DllImport("user32.dll")]
         private static extern bool GetCursorInfo(ref CursorInfo info);
         [DllImport("user32.dll")]
@@ -228,11 +243,13 @@ namespace LanDesktop.Direct
                     (int)((position.Y - screen.Y - icon.HotY) * scale), handle,
                     Math.Max(1, (int)(size.Width * scale)), Math.Max(1, (int)(size.Height * scale)), 0, IntPtr.Zero, 3);
             }
-            finally
-            {
-                if (icon.Mask != IntPtr.Zero) DeleteObject(icon.Mask);
-                if (icon.Color != IntPtr.Zero) DeleteObject(icon.Color);
-            }
+            finally { icon.Release(); }
+        }
+
+        private static bool OverTransferWindow(Point position, IntPtr transferWindow)
+        {
+            return transferWindow != IntPtr.Zero &&
+                GetAncestor(WindowFromPoint(position), 2 /* GA_ROOT */) == transferWindow;
         }
 
         internal static bool PaintCapturedCursor(IntPtr dc, Rectangle screen, double scale, Point position,
@@ -242,18 +259,146 @@ namespace LanDesktop.Direct
             if (DrawCursor(dc, screen, scale, position, cursor)) return true;
             // Some Windows sessions report a suppressed or empty cursor. Keep the
             // pointer visible over our own transfer UI without changing other apps.
-            if (transferWindow == IntPtr.Zero ||
-                GetAncestor(WindowFromPoint(position), 2 /* GA_ROOT */) != transferWindow) return false;
+            if (!OverTransferWindow(position, transferWindow)) return false;
             return DrawCursor(dc, screen, scale, position, Cursors.Arrow.Handle);
+        }
+
+        private static bool ReadCursor(IntPtr transferWindow, out CursorInfo cursor)
+        {
+            cursor = new CursorInfo { Size = Marshal.SizeOf(typeof(CursorInfo)) };
+            bool valid = GetCursorInfo(ref cursor);
+            if (!valid || (cursor.Flags & 1) == 0) cursor.Handle = IntPtr.Zero;
+            return valid || (transferWindow != IntPtr.Zero && GetCursorPos(out cursor.Position));
         }
 
         private static void PaintCursor(IntPtr dc, Rectangle screen, double scale, IntPtr transferWindow)
         {
-            var cursor = new CursorInfo { Size = Marshal.SizeOf(typeof(CursorInfo)) };
-            bool valid = GetCursorInfo(ref cursor);
-            if (!valid && (transferWindow == IntPtr.Zero || !GetCursorPos(out cursor.Position))) return;
-            PaintCapturedCursor(dc, screen, scale, cursor.Position,
-                valid && (cursor.Flags & 1) != 0 ? cursor.Handle : IntPtr.Zero, transferWindow);
+            CursorInfo cursor;
+            if (ReadCursor(transferWindow, out cursor))
+                PaintCapturedCursor(dc, screen, scale, cursor.Position, cursor.Handle, transferWindow);
+        }
+
+        private IntPtr pointerHandle;
+        private Size pointerSize;
+        private PointerShape pointerShape;
+        private long pointerCheck;
+
+        public DesktopPointer SamplePointer(IntPtr transferWindow)
+        {
+            HostDesktop.RequireAvailable();
+            Rectangle screen = Screen.PrimaryScreen.Bounds;
+            CursorInfo cursor;
+            if (!ReadCursor(transferWindow, out cursor))
+                return new DesktopPointer(0, 0, screen.Width, screen.Height, null);
+            return PointerAt(screen, cursor.Position, cursor.Handle, transferWindow, Stopwatch.GetTimestamp());
+        }
+
+        internal DesktopPointer PointerAt(Rectangle screen, Point position, IntPtr handle, IntPtr transferWindow, long now)
+        {
+            if (screen.Contains(position))
+            {
+                PointerShape shape = GetPointerShape(handle, now);
+                if (shape == null && OverTransferWindow(position, transferWindow))
+                    shape = GetPointerShape(Cursors.Arrow.Handle, now);
+                if (shape != null)
+                    return new DesktopPointer(position.X - screen.X, position.Y - screen.Y, screen.Width, screen.Height, shape);
+            }
+            pointerHandle = IntPtr.Zero;
+            return new DesktopPointer(0, 0, screen.Width, screen.Height, null);
+        }
+
+        private PointerShape GetPointerShape(IntPtr handle, long now)
+        {
+            if (handle == IntPtr.Zero) return null;
+            Size size = SystemInformation.CursorSize;
+            // Handles may be recycled or their contents replaced after a theme change.
+            // Recheck the pixels periodically, preserving identity on position-only updates.
+            if (handle == pointerHandle && size == pointerSize && now < pointerCheck) return pointerShape;
+            IconInfo icon;
+            if (!GetIconInfo(handle, out icon)) return null;
+            try
+            {
+                BitmapMetrics metrics;
+                bool monochrome = icon.Color == IntPtr.Zero;
+                if (GetBitmapMetrics(monochrome ? icon.Mask : icon.Color, Marshal.SizeOf(typeof(BitmapMetrics)),
+                    out metrics) == 0) return null;
+                // A monochrome cursor stores its AND and XOR planes one above the other.
+                int originalHeight = monochrome ? metrics.Height / 2 : metrics.Height;
+                if (metrics.Width < 1 || originalHeight < 1) return null;
+                double scale = Math.Min(1, (double)DesktopProtocol.MaxPointerSize / Math.Max(metrics.Width, originalHeight));
+                int width = Math.Max(1, (int)Math.Round(metrics.Width * scale));
+                int height = Math.Max(1, (int)Math.Round(originalHeight * scale));
+                int hotX = Math.Max(0, Math.Min(width - 1, (int)(icon.HotX * scale)));
+                int hotY = Math.Max(0, Math.Min(height - 1, (int)(icon.HotY * scale)));
+                byte[] bgra = RenderPointer(handle, width, height);
+                if (bgra == null) return null;
+                if (pointerShape == null || pointerShape.Width != width || pointerShape.Height != height ||
+                    pointerShape.HotX != hotX || pointerShape.HotY != hotY ||
+                    !System.Linq.Enumerable.SequenceEqual(pointerShape.Pixels, bgra))
+                    pointerShape = new PointerShape(width, height, hotX, hotY, bgra);
+                pointerHandle = handle;
+                pointerSize = size;
+                pointerCheck = now + Stopwatch.Frequency / 4;
+                return pointerShape;
+            }
+            finally { icon.Release(); }
+        }
+
+        private static byte[] RenderPointer(IntPtr handle, int width, int height)
+        {
+            // Draw on known backgrounds, never on the desktop image. GDI does not
+            // reliably populate the alpha byte for legacy AND/XOR cursors.
+            IntPtr dc = CreateCompatibleDC(IntPtr.Zero);
+            if (dc == IntPtr.Zero) return null;
+            IntPtr bitmap = IntPtr.Zero, old = IntPtr.Zero;
+            try
+            {
+                var info = new BitmapInfoHeader { Size = (uint)Marshal.SizeOf(typeof(BitmapInfoHeader)),
+                    Width = width, Height = -3 * height, Planes = 1, BitCount = 32 };
+                IntPtr start;
+                bitmap = CreateDIBSection(dc, ref info, 0, out start, IntPtr.Zero, 0);
+                if (bitmap == IntPtr.Zero) return null;
+                old = SelectObject(dc, bitmap);
+                if (old == IntPtr.Zero) return null;
+                byte[] black = new byte[width * height * 4], white = new byte[black.Length], grey = new byte[black.Length];
+                for (int i = 0; i < white.Length; i++) { white[i] = 255; grey[i] = 128; }
+                IntPtr middle = IntPtr.Add(start, black.Length), bottom = IntPtr.Add(middle, black.Length);
+                Marshal.Copy(black, 0, start, black.Length);
+                Marshal.Copy(white, 0, middle, white.Length);
+                Marshal.Copy(grey, 0, bottom, grey.Length);
+                if (!DrawIconEx(dc, 0, 0, handle, width, height, 0, IntPtr.Zero, 3) ||
+                    !DrawIconEx(dc, 0, height, handle, width, height, 0, IntPtr.Zero, 3) ||
+                    !DrawIconEx(dc, 0, 2 * height, handle, width, height, 0, IntPtr.Zero, 3) || !GdiFlush()) return null;
+                Marshal.Copy(start, black, 0, black.Length);
+                Marshal.Copy(middle, white, 0, white.Length);
+                Marshal.Copy(bottom, grey, 0, grey.Length);
+                DecodePointerAlpha(black, white, grey);
+                return black;
+            }
+            finally
+            {
+                if (old != IntPtr.Zero) SelectObject(dc, old);
+                if (bitmap != IntPtr.Zero) DeleteObject(bitmap);
+                DeleteDC(dc);
+            }
+        }
+
+        internal static void DecodePointerAlpha(byte[] black, byte[] white, byte[] grey)
+        {
+            // Source-over on black yields premultiplied colour. On white the
+            // difference is 255 - alpha in each channel. A midtone distinguishes
+            // dark grey XOR masks from semi-transparent grey edge pixels.
+            for (int i = 0; i < black.Length; i += 4)
+            {
+                bool xor = true;
+                int alpha = 0;
+                for (int c = i; c < i + 3; c++)
+                {
+                    xor &= white[c] == (black[c] ^ 255) && grey[c] == (black[c] ^ 128);
+                    alpha = Math.Max(alpha, 255 + black[c] - white[c]);
+                }
+                black[i + 3] = xor ? (byte)0 : (byte)Math.Min(255, alpha);
+            }
         }
 
         private void PrepareFrame(IntPtr source, int width, int height)
@@ -296,13 +441,21 @@ namespace LanDesktop.Direct
 
         internal bool FastScale(long now)
         {
-            return needsDetail && now - lastEncodedAt < DetailDelay;
+            return needsDetail && now - lastMotionAt < DetailDelay;
         }
 
         public bool Capture(MemoryStream jpeg, Size maxSize, out int width, out int height, IntPtr transferWindow,
-            bool slowLink)
+            bool slowLink, bool pointerLayer)
         {
             HostDesktop.RequireAvailable();
+            if (pointerLayer != separatePointer)
+            {
+                // The first clean desktop replaces any pointer baked into a legacy frame.
+                // Never compare across modes, even if the old pointer was hidden.
+                previousSize = Size.Empty;
+                needsDetail = false;
+                separatePointer = pointerLayer;
+            }
             Rectangle screen = Screen.PrimaryScreen.Bounds;
             Size target = CaptureSize(screen.Size, maxSize);
             width = target.Width;
@@ -330,11 +483,33 @@ namespace LanDesktop.Direct
                         screen.Width, screen.Height, copy);
                 }
                 if (!copied) throw new Win32Exception(Marshal.GetLastWin32Error());
-                PaintCursor(memoryDc, screen, (double)width / screen.Width, transferWindow);
+                if (!pointerLayer) PaintCursor(memoryDc, screen, (double)width / screen.Width, transferWindow);
                 if (!GdiFlush()) throw new IOException("无法完成本帧的桌面采集。");
             }
             finally { ReleaseDC(IntPtr.Zero, source); }
             return EncodeChangedFrame(jpeg, pixels, stride, frame, now, slowLink);
+        }
+
+        // A hover highlight or a blinking caret is a real change, but it shouldn't
+        // switch the whole desktop to the fast scaling filter. Probe a bounded grid
+        // only to choose quality. The exact comparison below still catches every pixel.
+        private bool BroadChange(IntPtr source, int rowBytes, Size size)
+        {
+            int columns = Math.Min(size.Width, 32), rows = Math.Min(size.Height, 18);
+            int budget = columns * rows / 16;
+            int span = Math.Min(32, size.Width / columns);
+            UIntPtr length = new UIntPtr((uint)(span * 3));
+            for (int y = 0; y < rows; y++)
+            {
+                int line = ((2 * y + 1) * size.Height / (2 * rows)) * rowBytes;
+                for (int x = 0; x < columns; x++)
+                {
+                    int offset = line + ((2 * x + 1) * size.Width / (2 * columns) - span / 2) * 3;
+                    if (memcmp(IntPtr.Add(previousPixels, offset), IntPtr.Add(source, offset), length) != 0 &&
+                        --budget < 0) return true;
+                }
+            }
+            return false;
         }
 
         internal bool EncodeChangedFrame(MemoryStream jpeg, IntPtr source, int rowBytes, Bitmap image, long now,
@@ -347,8 +522,15 @@ namespace LanDesktop.Direct
             long elapsed = now - lastEncodedAt;
             bool sameSize = previousPixels != IntPtr.Zero && image.Size == previousSize && previousLength == bytes;
             bool unchanged = sameSize && memcmp(previousPixels, source, length) == 0;
-            if (unchanged && elapsed < (needsDetail ? DetailDelay : RefreshInterval)) return false;
-            bool moving = sameSize && !unchanged && elapsed < DetailDelay;
+            bool fast = FastScale(now);
+            if (unchanged && (needsDetail ? fast : elapsed < RefreshInterval)) return false;
+            // Switching back to filtered scaling itself changes many pixels. Don't
+            // mistake the refinement for motion, or keep it waiting on small updates.
+            bool moving = sameSize && !unchanged && elapsed < DetailDelay && (!needsDetail || fast) &&
+                BroadChange(source, rowBytes, image.Size);
+            if (moving) lastMotionAt = now;
+            moving |= fast && sameSize;
+            if (encoder == null) encoder = new DesktopJpegEncoder();
             encoder.Encode(jpeg, source, rowBytes, image, moving ? (slowLink ? 2 : 1) : 0);
             needsDetail = moving;
             if (previousLength != bytes)
@@ -379,7 +561,7 @@ namespace LanDesktop.Direct
         public void Dispose()
         {
             ReleaseFrame();
-            encoder.Dispose();
+            if (encoder != null) encoder.Dispose();
         }
     }
 

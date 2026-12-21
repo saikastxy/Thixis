@@ -15,11 +15,11 @@ namespace LanDesktop.Controller
         public const string Usage = "LanDesktopAgent.exe --projects [sessions]\n" +
             "LanDesktopAgent.exe --desktop\n" +
             "LanDesktopAgent.exe --desktop sessions\n" +
-            "LanDesktopAgent.exe --desktop upload SESSION LOCAL_FILE REMOTE_FILE [--summary REASON]\n" +
-            "LanDesktopAgent.exe --desktop download SESSION REMOTE_FILE LOCAL_FILE [--summary REASON]\n" +
+            "LanDesktopAgent.exe --desktop upload SESSION LOCAL_FILE REMOTE_FILE [--summary REASON] [--verify-sha256] [--expected-sha256 HEX]\n" +
+            "LanDesktopAgent.exe --desktop download SESSION REMOTE_FILE LOCAL_FILE [--summary REASON] [--verify-sha256] [--expected-sha256 HEX]\n" +
             "LanDesktopAgent.exe --desktop status SESSION TRANSFER_ID\n" +
             "LOCAL_FILE is an absolute path. REMOTE_FILE is relative to the Host agent folder.\n" +
-            "Explain the new version with --summary for the receiver's overwrite prompt.\n" +
+            "Explain the new version with --summary for the overwrite prompt.\n" +
             "LanDesktopAgent.exe --host IPv4 --user SSH_USER --identity PRIVATE_KEY --known-hosts KNOWN_HOSTS";
         public readonly uint Host;
         private readonly string user, identity, knownHosts;

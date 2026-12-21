@@ -32,6 +32,7 @@ internal static class DesktopMcpTests
         private readonly DesktopViewer viewer;
         private readonly Task receiving;
         public readonly SslStream Wire;
+        public bool PointerEnabled;
 
         public Host(X509Certificate2 cert, string target, bool invitation)
         {
@@ -52,6 +53,7 @@ internal static class DesktopMcpTests
             for (;;)
             {
                 byte tag = DesktopProtocol.ReadTag(Wire);
+                if (tag == DesktopProtocol.EnablePointer) { PointerEnabled = true; continue; }
                 if (tag == DesktopProtocol.EnableFileTransfer || tag == DesktopProtocol.EnableTerminalShortcut) continue;
                 if (files != null && FileTransfer.IsPacket(tag)) { files.ReadPacket(tag); continue; }
                 var input = DesktopProtocol.ReadInput(Wire, tag);
@@ -95,9 +97,9 @@ internal static class DesktopMcpTests
         return result.ContainsKey("isError") && Object.Equals(result["isError"], true);
     }
 
-    private static byte[] Picture(Color color)
+    private static byte[] Picture(Color color, int width = 13)
     {
-        using (var bitmap = new Bitmap(13, 9))
+        using (var bitmap = new Bitmap(width, 9))
         using (var graphics = Graphics.FromImage(bitmap))
         using (var output = new MemoryStream())
         {
@@ -114,6 +116,7 @@ internal static class DesktopMcpTests
         Check(SpinWait.SpinUntil(() => (id = client.Find(target)) != null, 5000), "Approved target missing: " + target);
         Check(Failed(client.Call("desktop_screenshot", new { session = id })), "Screenshot before first frame");
         host.CheckControlsBeforeFrame();
+        Check(host.PointerEnabled, "viewer opted in to independent pointer updates");
         DesktopProtocol.WriteFrame(host.Wire, 13, 9, jpeg);
         Dictionary<string, object> image = null;
         Check(SpinWait.SpinUntil(delegate {
@@ -149,6 +152,36 @@ internal static class DesktopMcpTests
         return result;
     }
 
+    private static void Observe(McpTestClient client, Host host, string session)
+    {
+        var changed = Task.Run(delegate {
+            return client.Call("desktop_click", new { session, x = 2, y = 3, wait_for_change = true });
+        });
+        Check(host.ReadInput().Kind == InputKind.ButtonDown && host.ReadInput().Kind == InputKind.ButtonUp, "one click");
+        Thread.Sleep(60);
+        var shape = new PointerShape(1, 1, 0, 0, new byte[] { 0, 255, 0, 255 });
+        var pointer = new DesktopPointer(2, 3, 13, 9, shape);
+        DesktopProtocol.WritePointer(host.Wire, pointer, null);
+        DesktopProtocol.WritePointer(host.Wire, new DesktopPointer(8, 4, 13, 9, shape), pointer);
+        DesktopProtocol.WriteFrame(host.Wire, 13, 9, Picture(Color.Red));
+        Thread.Sleep(220);
+        Check(!changed.IsCompleted, "pointer motion or an identical keepalive was considered a change");
+        DesktopProtocol.WriteFrame(host.Wire, 13, 9, Picture(Color.Green));
+        Check(Parts(changed.Result).Any(x => Object.Equals(x["type"], "image")) &&
+            Object.Equals(((Dictionary<string, object>)changed.Result["structuredContent"])["status"], "changed"),
+            "changed screenshot not returned");
+        var idle = client.Call("desktop_click", new { session, x = 1, y = 1, wait_for_change = true, timeout_ms = 350 });
+        Check(Parts(idle).Single()["text"].ToString().Contains("未观察到变化"), "timeout did not distinguish queueing");
+        Check(host.ReadInput().Kind == InputKind.ButtonDown && host.ReadInput().Kind == InputKind.ButtonUp, "timeout click");
+        DesktopProtocol.WriteFrame(host.Wire, 15, 9, Picture(Color.Green, 15));
+        Thread.Sleep(180);
+        var resized = client.Call("desktop_click", new { session, x = 3, y = 1, wait_for_change = true });
+        var state = (Dictionary<string, object>)resized["structuredContent"];
+        Check(Object.Equals(state["status"], "resized") && Object.Equals(state["width"], 15), "stale click not suppressed");
+        client.Call("desktop_move", new { session, x = 0, y = 0 });
+        Check(host.ReadInput().Kind == InputKind.Move, "click repeated on timeout or resize");
+    }
+
     private static void Files(string executable, McpTestClient client, Host host, string session, string other)
     {
         string dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "MCP files " + Guid.NewGuid().ToString("N"))).FullName;
@@ -169,7 +202,8 @@ internal static class DesktopMcpTests
                 // The Host reads file packets until the final cursor movement.
                 Task<DesktopInput> loop = Task.Run(() => host.ReadInput(files));
                 var sent = Progress(client.Call("desktop_upload_file", new {
-                    session, local_path = source, remote_path = name, summary }), "saved");
+                    session, local_path = source, remote_path = name, summary, verify_sha256 = true }), "saved");
+                Check((bool)sent["verified"] && ((string)sent["sha256"]).Length == 64, "missing SHA-256");
                 Check(File.ReadAllBytes(remote).SequenceEqual(bytes) && Object.Equals(sent["bytes"], bytes.Length),
                     "MCP upload did not save exact bytes");
                 Check(Failed(client.Call("desktop_transfer_status", new { session = other, transfer_id = sent["transfer_id"] })),
@@ -179,7 +213,8 @@ internal static class DesktopMcpTests
                 Check(Failed(client.Call("desktop_download_file", new {
                     session, local_path = local, remote_path = "../bad", summary })), "traversal allowed");
                 var cli = Json.Deserialize<Dictionary<string, object>>(Cli(executable, "download " + session +
-                    " \"" + name + "\" \"" + local + "\" --summary \"" + summary + "\""));
+                    " \"" + name + "\" \"" + local + "\" --summary \"" + summary + "\" --expected-sha256 " + sent["sha256"]));
+                Check((bool)cli["verified"] && Object.Equals(cli["sha256"], sent["sha256"]), "CLI verified download");
                 Check(Object.Equals(cli["status"], "saved") && Object.Equals(cli["local_path"], local) &&
                     File.ReadAllBytes(local).SequenceEqual(bytes), "CLI download did not save exact bytes");
                 Check(Cli(executable, "download " + session + " missing.bin \"" + local + "\"", false).Contains("不存在"),
@@ -206,7 +241,7 @@ internal static class DesktopMcpTests
                 Thread.Sleep(2200); // Let the command receive awaiting_confirmation and poll once.
                 Check(!retry.IsCompleted, "CLI did not wait for the receiver");
                 files.ResolveOverwrite(files.PendingOverwrite, false);
-                Check(retry.Wait(5000) && retry.Result.Contains("等待接收方") && retry.Result.Contains("保留原文件"),
+                Check(retry.Wait(5000) && retry.Result.Contains("等待确认覆盖") && retry.Result.Contains("保留原文件"),
                     "CLI reported a declined overwrite as saved");
                 string copy = Path.Combine(dir, "final.txt");
                 Progress(client.Call("desktop_download_file", new {
@@ -222,12 +257,219 @@ internal static class DesktopMcpTests
     [STAThread]
     private static int Main(string[] args)
     {
+        if (args.Length == 2 && args[0] == "--fixture")
+        {
+            Console.OutputEncoding = new UTF8Encoding(false);
+            if (args[1] == "builtin" || args[1] == "direct")
+            {
+                Console.InputEncoding = new UTF8Encoding(false);
+                var request = Json.Deserialize<Dictionary<string, string>>(Console.In.ReadToEnd());
+                if (args[1] == "direct")
+                {
+                    string fingerprint = "SHA256:" + new string('x', 43);
+                    if (request["Code"] != "" || Convert.FromBase64String(request["Identity"]).Length != 32) return 3;
+                    if (request["HostPin"] == null && request["Command"] == "hostname")
+                    {
+                        Console.WriteLine(fingerprint);
+                        Console.WriteLine(Environment.MachineName);
+                        return 0;
+                    }
+                    if (request["HostPin"] != fingerprint) return 4;
+                    Console.Write(request["Command"]);
+                    return 0;
+                }
+                if (request["Code"] != "测试用终端密码") return 2;
+                if (request["Command"] == "large-output")
+                {
+                    Console.Write(new string('文', 8191) + "🚀结束");
+                    Console.Error.Write(new string('\u0001', 8193));
+                    return 7;
+                }
+                Console.Write(request["Command"] == "hostname" ? Environment.MachineName : request["Command"]);
+                return 0;
+            }
+            if (args[1] == "hostname") { Console.WriteLine(Environment.MachineName); return 0; }
+            if (args[1] == "slow")
+            {
+                Console.Write("开始");
+                Console.Out.Flush();
+                Thread.Sleep(2700);
+                Console.Write("结束");
+                return 0;
+            }
+            Console.Write("stdout");
+            Console.Error.Write("stderr");
+            return 7;
+        }
         try { Exercise(args[0]); return 0; }
         catch (Exception ex)
         {
             for (; ex != null; ex = ex.InnerException)
                 Console.Error.WriteLine(ex.GetType().Name + ": " + ex.Message);
             return 1;
+        }
+    }
+
+    private static void Ssh(McpTestClient client, string target, string desktop)
+    {
+        string id;
+        Check(Failed(client.Call("terminal_run", new { session = desktop, command = "hostname" })),
+            "desktop alone exposed command execution");
+        using (var ssh = new SshAgentSession(target, "fixture", command =>
+            new ProcessStartInfo(typeof(DesktopMcpTests).Assembly.Location, "--fixture " + command)))
+        {
+            string summary = ssh.VerifyAndPublish();
+            var sessions = client.Sessions("desktop_sessions");
+            var terminal = sessions.Single(s => s["mode"] == "terminal");
+            id = terminal["session"];
+            Check(summary == terminal["summary"] && terminal["hostname"] == Environment.MachineName &&
+                sessions.Single(s => s["session"] == desktop)["summary"].Contains("终端已授权"), "SSH session summary");
+            Check(Failed(client.Call("desktop_screenshot", new { session = id })), "terminal exposed desktop");
+            var result = Progress(client.Call("terminal_run", new { session = id, command = "fail" }), "exited");
+            Check((int)result["exit_code"] == 7 && (string)result["stdout"] == "stdout" && (string)result["stderr"] == "stderr",
+                "separate process outputs and nonzero exit code");
+            var slow = Progress(client.Call("terminal_run", new { session = id, command = "slow" }), "running");
+            string combined = (string)slow["stdout"];
+            for (int i = 0; i < 24 && slow["exit_code"] == null; i++)
+            {
+                var reply = client.Call("terminal_output", new { session = id, task_id = slow["task_id"],
+                    stdout_offset = slow["stdout_offset"], stderr_offset = slow["stderr_offset"] });
+                slow = (Dictionary<string, object>)reply["structuredContent"];
+                combined += (string)slow["stdout"];
+            }
+            Check(combined == "开始结束" && Object.Equals(slow["exit_code"], 0), "SSH continuation offsets");
+        }
+        Check(Failed(client.Call("terminal_run", new { session = id, command = "hostname" })) &&
+            client.Sessions("desktop_sessions").Single(s => s["session"] == desktop)["summary"].Contains("终端未授权"),
+            "SSH authorization outlived its window");
+        using (var builtIn = new SshAgentSession(target, "Thixis", command =>
+            new ProcessStartInfo(typeof(DesktopMcpTests).Assembly.Location, "--fixture builtin"), "测试用终端密码"))
+        {
+            builtIn.VerifyAndPublish();
+            var sessions = client.Sessions("desktop_sessions");
+            var terminal = sessions.Single(s => s["mode"] == "terminal" && s["terminal_type"] == "thixis");
+            Check(!Json.Serialize(sessions).Contains("测试用终端密码"), "pairing code leaked through session listing");
+            var result = Progress(client.Call("terminal_run", new { session = terminal["session"], command = "测试输出" }), "exited");
+            Check((string)result["stdout"] == "测试输出", "built-in terminal pipe input and output");
+        }
+        using (var direct = new SshAgentSession(target, "Thixis", command =>
+            new ProcessStartInfo(typeof(DesktopMcpTests).Assembly.Location, "--fixture direct"), ""))
+        {
+            direct.VerifyAndPublish();
+            var sessions = client.Sessions("desktop_sessions");
+            var terminal = sessions.Single(s => s["mode"] == "terminal" && s["terminal_type"] == "thixis");
+            Check(terminal["hostname"] == Environment.MachineName && !Json.Serialize(sessions).Contains("SHA256:"),
+                "direct terminal probe retains the host pin outside of session metadata");
+            var result = Progress(client.Call("terminal_run", new { session = terminal["session"], command = "定向任务" }), "exited");
+            Check((string)result["stdout"] == "定向任务", "direct terminal uses the pinned host for subsequent jobs");
+            var log = new StringBuilder();
+            var typed = Task.Run(() => direct.RunInWindow("标签命令", text => log.Append(text)));
+            Check(typed.Wait(5000) && typed.Result == 0 && log.ToString() == "标签命令", "tab command uses its own output");
+        }
+    }
+
+    private static Dictionary<string, object>[] Dispatch(McpTestClient client, params object[] jobs)
+    {
+        var reply = client.Call("terminal_run_many", new { jobs });
+        Check(!Failed(reply), Json.Serialize(reply));
+        var payload = (Dictionary<string, object>)reply["structuredContent"];
+        return ((System.Collections.IEnumerable)payload["results"]).Cast<Dictionary<string, object>>().ToArray();
+    }
+
+    private static DesktopPipeServer ProjectFixture(SessionInfo info)
+    {
+        var pipe = new DesktopPipeServer(delegate(string name, Dictionary<string, object> args) {
+            if (name == "desktop_info") return info.Describe();
+            if (name != "project_context") throw new InvalidOperationException("project only");
+            return new { structuredContent = new { project = info.Describe()["project"] } };
+        });
+        pipe.Start();
+        return pipe;
+    }
+
+    private static void MultipleDevices(string executable, McpTestClient client, string first, string second)
+    {
+        // The two devices deliberately report the same hostname. Match the
+        // target and mode, then use the independent ID for every operation.
+        int started = 0;
+        using (var together = new CountdownEvent(2))
+        using (var projects = new McpTestClient(executable, "--projects"))
+        using (var left = new SessionInfo(first, Environment.MachineName, "project"))
+        using (var right = new SessionInfo(second, Environment.MachineName, "project"))
+        using (ProjectFixture(left))
+        using (ProjectFixture(right))
+        {
+            left.UpdateProject(new ProjectOption(new Dictionary<string, object> {
+                { "project_id", Guid.NewGuid().ToString("N") }, { "name", "A" }, { "read_only", false } }), true);
+            right.UpdateProject(new ProjectOption(new Dictionary<string, object> {
+                { "project_id", Guid.NewGuid().ToString("N") }, { "name", "B" }, { "read_only", true } }), true);
+            Func<string, ProcessStartInfo> start = delegate(string command) {
+                if (command != "hostname") Interlocked.Increment(ref started);
+                if (command == "左" || command == "右")
+                {
+                    together.Signal();
+                    if (!together.Wait(5000)) throw new IOException("Terminal calls were serialized.");
+                }
+                return new ProcessStartInfo(typeof(DesktopMcpTests).Assembly.Location, "--fixture builtin");
+            };
+            using (var a = new SshAgentSession(first, "Thixis", start, "测试用终端密码"))
+            using (var b = new SshAgentSession(second, "Thixis", start, "测试用终端密码"))
+            {
+                a.VerifyAndPublish();
+                b.VerifyAndPublish();
+                var all = client.Sessions("desktop_sessions");
+                string one = all.Single(s => s["target"] == first && s["mode"] == "terminal")["session"];
+                string two = all.Single(s => s["target"] == second && s["mode"] == "terminal")["session"];
+                Check(one != two && !Json.Serialize(projects.Request("tools/list", new { })).Contains("terminal_run"),
+                    "terminal sessions or project-only tools not isolated");
+                foreach (string target in new[] { first, second })
+                {
+                    var matches = Json.Deserialize<Dictionary<string, string>[]>((string)Parts(
+                        client.Call("desktop_sessions", new { target })).Single()["text"]);
+                    Check(matches.Length == 3 && matches.All(s => s["target"] == target), "target filter mixed devices");
+                    var item = Json.Deserialize<Dictionary<string, string>[]>((string)Parts(
+                        projects.Call("project_sessions", new { target })).Single()["text"]).Single();
+                    var context = client.Call("project_context", new { session = item["session"] });
+                    Check(item["mode"] == "project" && item["target"] == target &&
+                        Object.Equals(((Dictionary<string, object>)context["structuredContent"])["project"],
+                            target == first ? "A" : "B"), "project call routed to the wrong device");
+                }
+                var job = new { session = one, command = "must not run" };
+                Check(Failed(client.Call("terminal_run_many", new { jobs = new[] { job, job } })) &&
+                    Failed(client.Call("terminal_run_many", new { jobs = new[] { job, new { session = two, command = "" } } })) &&
+                    Failed(client.Call("terminal_run_many", new { jobs = new[] { new { session = one, command = "x", all = true } } })) &&
+                    Failed(client.Call("terminal_run_many", new { jobs = new[] { new { session = one, command = new string('x', 8193) } } })) &&
+                    Failed(client.Call("terminal_run_many", new { jobs = Enumerable.Range(0, 9).Select(i =>
+                        new { session = i == 0 ? one : Guid.NewGuid().ToString("N"), command = "x" }).ToArray() })) &&
+                    Failed(client.Call("terminal_run_many", new { jobs = new object[0] })) && started == 0,
+                    "malformed batch had side effects");
+                var results = Dispatch(client, new { session = two, target = second, command = "右" },
+                    new { session = one, command = "左" });
+                Check(results.Length == 2 && started == 2 && Object.Equals(results[0]["session"], two) &&
+                    Object.Equals(results[0]["target"], second) && Object.Equals(results[0]["stdout"], "右") &&
+                    Object.Equals(results[1]["session"], one) && Object.Equals(results[1]["target"], first) &&
+                    Object.Equals(results[1]["stdout"], "左"), "parallel terminal routing or order");
+                Check(Failed(client.Call("terminal_output", new { session = two, task_id = results[1]["task_id"] })) &&
+                    !Failed(client.Call("terminal_output", new { session = one, task_id = results[1]["task_id"] })),
+                    "batch task crossed terminal sessions");
+                string project = all.Single(s => s["target"] == first && s["mode"] == "project")["session"];
+                string desktop = all.Single(s => s["target"] == second && s["mode"] == "desktop")["session"];
+                var denied = Dispatch(client, new { session = project, command = "blocked" },
+                    new { session = desktop, command = "blocked" }, new { session = one, target = second, command = "blocked" });
+                Check(denied.All(item => item.ContainsKey("error")) && started == 2, "terminal mode or address not checked");
+                a.Dispose();
+                var partial = Dispatch(client, job, new { session = two, command = "继续" });
+                Check(partial[0].ContainsKey("error") && Object.Equals(partial[1]["stdout"], "继续") && started == 3,
+                    "revoked terminal disrupted the other device");
+                var page = Dispatch(client, new { session = two, command = "large-output" }).Single();
+                Check((bool)page["more"] && !(bool)page["truncated"] && (int)page["exit_code"] == 7 &&
+                    (int)page["stdout_offset"] == 8191 && (int)page["stderr_offset"] == 8192 &&
+                    !Json.Serialize(page).Contains("测试用终端密码"), "terminal batch paging or secret exposure");
+                var tail = Progress(client.Call("terminal_output", new { session = two, task_id = page["task_id"],
+                    stdout_offset = page["stdout_offset"], stderr_offset = page["stderr_offset"] }), "exited");
+                Check(!(bool)tail["more"] && (string)tail["stdout"] == "🚀结束" && (string)tail["stderr"] == "\u0001",
+                    "batch offsets lost log data or split a surrogate pair");
+            }
         }
     }
 
@@ -249,17 +491,20 @@ internal static class DesktopMcpTests
             using (var second = new Host(cert, target + "-B", false))
             {
                 string b = Approve(client, second, target + "-B", Picture(Color.Blue));
+                Ssh(client, target + "-B", b);
                 string a;
                 using (var first = new Host(cert, target, true))
                 {
                     a = Approve(client, first, target, Picture(Color.Red));
                     Check(a != b, "Two desktops received the same ID");
+                    MultipleDevices(executable, client, target, target + "-B");
                     Check(Failed(client.Call("desktop_click", new { session = a, x = 13, y = 8 })), "Off-screen click");
                     Check(!Failed(client.Call("desktop_click", new { session = a, x = 12, y = 8, button = "right" })), "Click failed");
                     var down = first.ReadInput();
                     var up = first.ReadInput();
                     Check(down.Kind == InputKind.ButtonDown && up.Kind == InputKind.ButtonUp && down.Value == 2 &&
                         down.X == 65535 && down.Y == 65535, "Click did not reach the selected TLS peer");
+                    Observe(client, first, a);
                     Files(executable, client, first, a, b);
                 }
                 Check(client.Find(target) == null && Failed(client.Call("desktop_key", new { session = a, keys = new[] { 65 } })),
