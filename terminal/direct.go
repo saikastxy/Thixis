@@ -236,7 +236,7 @@ func runDirectClient(address string, gui bool) error {
 		return err
 	}
 	fmt.Printf("正在连接 %s，等待被控端允许…\n", ip)
-	return withTerminal(ip, config, nil, func(tcp net.Conn, client *ssh.Client) error {
+	return withTerminal(ip, config, nil, false, func(tcp net.Conn, client *ssh.Client) error {
 		return interactiveShell(tcp, client, fd)
 	})
 }

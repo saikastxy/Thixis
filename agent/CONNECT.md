@@ -54,6 +54,8 @@ args = ["--desktop"]
 
 使用与 Codex 相同的 Windows 用户和登录会话打开新版 `Controller.exe`。要操作桌面时连接**当前桌面**，桌面配对码只填在控制端窗口。也可以单独连接项目或授权终端。MCP 可以提前启动并完成握手。调用 `desktop_sessions`，从返回的 JSON 数组中按 `target` 和 `mode` 核对设备与权限，复制对应的 `session`。空数组表示没有符合条件的可用会话。
 
+支持自动重连的桌面会返回 `device_id`，对应本机当前 Windows 用户的设备公钥指纹。断线时原 `session` 作废。恢复后应不带旧 `target` 再次列出会话，核对 `device_id`、`mode`、新地址和权限后选择新 ID。多条会话共用一个设备 ID 时还需确认使用哪一条。关联终端需在控制端重新点「供 Agent 使用」。先检查中断前的文件、命令或点击是否已经生效，避免重复执行。
+
 | 工具 | 参数与结果 |
 | --- | --- |
 | `desktop_sessions` | 省略参数列出全部桌面、项目和终端连接，传 `target` 可精确筛选地址。按 `hostname`、`target` 和 `mode` 选取 `session`。查看 `summary`、`next_step`、`agent_files`、`sha256_supported`、`project_status`、`read_only`、`terminal_authorized` |

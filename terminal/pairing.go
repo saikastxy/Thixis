@@ -124,6 +124,10 @@ func (p *terminalPairing) serverConfig(wire io.ReadWriter) (*ssh.ServerConfig, e
 	if err := readPairingVersion(wire); err != nil {
 		return nil, err
 	}
+	return p.serverConfigAfterVersion(wire)
+}
+
+func (p *terminalPairing) serverConfigAfterVersion(wire io.ReadWriter) (*ssh.ServerConfig, error) {
 	if _, err := wire.Write(append([]byte(pairingVersion), p.salt[:]...)); err != nil {
 		return nil, err
 	}
@@ -172,7 +176,11 @@ func (p *terminalPairing) accept(raw net.Conn) (*ssh.ServerConn, <-chan ssh.NewC
 }
 
 func pairedClientConfig(wire io.ReadWriter, code []byte) (*ssh.ClientConfig, error) {
-	if _, err := io.WriteString(wire, pairingVersion); err != nil {
+	return pairedClientConfigWithHeader(wire, code, pairingVersion)
+}
+
+func pairedClientConfigWithHeader(wire io.ReadWriter, code []byte, header string) (*ssh.ClientConfig, error) {
+	if _, err := io.WriteString(wire, header); err != nil {
 		return nil, err
 	}
 	if err := readPairingVersion(wire); err != nil {

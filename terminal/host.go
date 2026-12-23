@@ -21,6 +21,8 @@ type terminalRunner func(ssh.Channel, terminalSize, <-chan terminalSize, <-chan 
 
 const maxTerminalConnections = 8
 
+const terminalHangup = "终端共享已停止或本次桌面授权已结束。"
+
 // Each accepted connection gets its own authentication exchange.
 type terminalAcceptor interface {
 	accept(net.Conn) (*ssh.ServerConn, <-chan ssh.NewChannel, <-chan *ssh.Request, error)
@@ -34,30 +36,69 @@ type loginAttempt struct {
 type handshakeLimiter struct {
 	mu       sync.Mutex
 	attempts map[*loginAttempt]struct{}
+	changed  chan struct{}
+}
+
+func (l *handshakeLimiter) begin(ip string, now time.Time) *loginAttempt {
+	attempt, _ := l.reserve(ip, now)
+	return attempt
+}
+
+// Several windows can start together on one desktop. Queue only behind
+// outstanding checks, never past the original deadline or a failure limit.
+func (l *handshakeLimiter) wait(ctx context.Context, ip string, deadline time.Time) *loginAttempt {
+	for ctx.Err() == nil && time.Now().Before(deadline) {
+		attempt, changed := l.reserve(ip, time.Now())
+		if changed == nil {
+			return attempt
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return nil
+		case <-time.After(time.Until(deadline)):
+			return nil
+		}
+	}
+	return nil
 }
 
 // Reserve an attempt before reading from the peer, so parallel handshakes
 // cannot all spend the last remaining attempt in the same time window.
-func (l *handshakeLimiter) begin(ip string, now time.Time) *loginAttempt {
+func (l *handshakeLimiter) reserve(ip string, now time.Time) (*loginAttempt, <-chan struct{}) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	count := 0
+	var count, failed, totalFailed int
 	for attempt := range l.attempts {
 		if !attempt.failedAt.IsZero() && now.Sub(attempt.failedAt) >= time.Minute {
 			delete(l.attempts, attempt)
-		} else if attempt.ip == ip {
+			continue
+		}
+		if !attempt.failedAt.IsZero() {
+			totalFailed++
+			if attempt.ip == ip {
+				failed++
+			}
+		}
+		if attempt.ip == ip {
 			count++
 		}
 	}
+	if failed >= 5 || totalFailed >= 30 {
+		return nil, nil
+	}
 	if count >= 5 || len(l.attempts) >= 30 {
-		return nil
+		if l.changed == nil {
+			l.changed = make(chan struct{})
+		}
+		return nil, l.changed
 	}
 	if l.attempts == nil {
 		l.attempts = make(map[*loginAttempt]struct{})
 	}
 	attempt := &loginAttempt{ip: ip}
 	l.attempts[attempt] = struct{}{}
-	return attempt
+	return attempt, nil
 }
 
 func (l *handshakeLimiter) finish(attempt *loginAttempt, success bool, now time.Time) {
@@ -67,6 +108,10 @@ func (l *handshakeLimiter) finish(attempt *loginAttempt, success bool, now time.
 		delete(l.attempts, attempt)
 	} else {
 		attempt.failedAt = now
+	}
+	if l.changed != nil {
+		close(l.changed)
+		l.changed = nil
 	}
 }
 
@@ -120,6 +165,16 @@ func runHost(bind string, gui bool, desktopPeer net.IP) error {
 
 func listenForTerminals(ctx context.Context, listener net.Listener, pairing terminalAcceptor,
 	onLAN func(net.IP) bool, run terminalRunner) error {
+	return terminalService{pairing: pairing, log: os.Stdout}.listen(ctx, listener, onLAN, run)
+}
+
+type terminalService struct {
+	pairing terminalAcceptor
+	shared  *desktopGrants
+	log     io.Writer
+}
+
+func (s terminalService) listen(ctx context.Context, listener net.Listener, onLAN func(net.IP) bool, run terminalRunner) error {
 	ctx, cancel := context.WithCancel(ctx)
 	stopListener := context.AfterFunc(ctx, func() { listener.Close() })
 	var pending sync.WaitGroup
@@ -129,7 +184,7 @@ func listenForTerminals(ctx context.Context, listener net.Listener, pairing term
 		pending.Wait()
 	}()
 	timeout := 10 * time.Second
-	if custom, ok := pairing.(interface{ handshakeTimeout() time.Duration }); ok {
+	if custom, ok := s.pairing.(interface{ handshakeTimeout() time.Duration }); ok {
 		timeout = custom.handshakeTimeout()
 	}
 	slots := make(chan struct{}, maxTerminalConnections)
@@ -142,12 +197,12 @@ func listenForTerminals(ctx context.Context, listener net.Listener, pairing term
 		defer statusMu.Unlock()
 		if connected {
 			active++
-			fmt.Printf("终端已连接　%s\n", peer)
+			fmt.Fprintf(s.log, "终端已连接　%s\n", peer)
 		} else {
 			active--
-			fmt.Printf("终端已断开　%s\n", peer)
+			fmt.Fprintf(s.log, "终端已断开　%s\n", peer)
 		}
-		fmt.Printf("终端连接数　%d\n", active)
+		fmt.Fprintf(s.log, "终端连接数　%d\n", active)
 	}
 	for {
 		raw, err := listener.Accept()
@@ -172,14 +227,35 @@ func listenForTerminals(ctx context.Context, listener net.Listener, pairing term
 			if !onLAN(peer) {
 				return
 			}
-			stopConnection := context.AfterFunc(ctx, func() { raw.Close() })
+			session, end := context.WithCancel(ctx)
+			defer end()
+			stopConnection := context.AfterFunc(session, func() { raw.Close() })
 			defer stopConnection()
-			if err := raw.SetDeadline(time.Now().Add(timeout)); err != nil {
+			deadline := time.Now().Add(timeout)
+			if err := raw.SetDeadline(deadline); err != nil {
 				return
 			}
-			attempt := limiter.begin(peer.String(), time.Now())
+			var attempt *loginAttempt
+			if s.shared != nil {
+				attempt = limiter.wait(session, peer.String(), deadline)
+			} else {
+				attempt = limiter.begin(peer.String(), time.Now())
+			}
 			if attempt == nil {
 				return
+			}
+			pairing := s.pairing
+			if s.shared != nil {
+				grant := s.shared.selectGrant(raw, peer)
+				if grant == nil {
+					limiter.finish(attempt, false, time.Now())
+					return
+				}
+				pairing = grant
+				// Removing this grant interrupts its handshakes, PTYs and
+				// commands without affecting any other desktop on this IP.
+				unlink := context.AfterFunc(grant.ctx, end)
+				defer unlink()
 			}
 			conn, channels, requests, err := pairing.accept(raw)
 			limiter.finish(attempt, err == nil, time.Now())
@@ -187,29 +263,43 @@ func listenForTerminals(ctx context.Context, listener net.Listener, pairing term
 				return
 			}
 			defer conn.Close()
-			if ctx.Err() != nil || !onLAN(peer) || raw.SetDeadline(time.Time{}) != nil {
+			// Handshakes are aborted immediately. Once authenticated, the
+			// session owns shutdown so it can report a hangup before TCP EOF.
+			if !stopConnection() || session.Err() != nil || !onLAN(peer) || raw.SetDeadline(time.Time{}) != nil {
 				return
 			}
 			report(peer, true)
 			defer report(peer, false)
-			serveConnected(conn, channels, requests, func() bool { return onLAN(peer) }, run)
+			s.serveConnected(session, conn, channels, requests, func() bool { return onLAN(peer) }, run)
 		}()
 	}
 }
 
-func serveConnected(conn ssh.Conn, channels <-chan ssh.NewChannel, requests <-chan *ssh.Request,
+func (s terminalService) serveConnected(ctx context.Context, conn ssh.Conn, channels <-chan ssh.NewChannel, requests <-chan *ssh.Request,
 	onLAN func() bool, run terminalRunner) {
-	gone := make(chan struct{})
+	closed := make(chan struct{})
 	go func() {
 		conn.Wait()
-		close(gone)
+		close(closed)
 	}()
+	active, cancel := context.WithCancel(ctx)
+	defer cancel()
 	go func() {
+		defer cancel()
 		ticker := time.NewTicker(3 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
-			case <-gone:
+			case <-closed:
+				return
+			case <-active.Done():
+				// Stop the job immediately. Only the final SSH notification
+				// gets a grace period, bounded by the launcher's 2 s timeout.
+				select {
+				case <-closed:
+				case <-time.After(1500 * time.Millisecond):
+					conn.Close()
+				}
 				return
 			case <-ticker.C:
 				if !onLAN() {
@@ -219,8 +309,8 @@ func serveConnected(conn ssh.Conn, channels <-chan ssh.NewChannel, requests <-ch
 			}
 		}
 	}()
-	if err := serveTerminal(channels, requests, gone, run); err != nil {
-		fmt.Println(err)
+	if err := serveTerminal(channels, requests, active.Done(), run); err != nil {
+		fmt.Fprintln(s.log, err)
 	}
 }
 
@@ -322,7 +412,7 @@ func handleTerminal(channel ssh.Channel, requests <-chan *ssh.Request, gone <-ch
 					req.Reply(false, nil)
 					continue
 				}
-				changes, disconnected := terminalChanges(requests)
+				changes, disconnected := terminalChanges(requests, gone)
 				if err := req.Reply(true, nil); err != nil {
 					return err
 				}
@@ -334,12 +424,21 @@ func handleTerminal(channel ssh.Channel, requests <-chan *ssh.Request, gone <-ch
 	}
 }
 
-func terminalChanges(requests <-chan *ssh.Request) (<-chan terminalSize, <-chan struct{}) {
+func terminalChanges(requests <-chan *ssh.Request, gone <-chan struct{}) (<-chan terminalSize, <-chan struct{}) {
 	changes := make(chan terminalSize, 1)
 	disconnected := make(chan struct{})
 	go func() {
 		defer close(disconnected)
-		for req := range requests {
+		for {
+			var req *ssh.Request
+			select {
+			case <-gone:
+				return
+			case req = <-requests:
+				if req == nil {
+					return
+				}
+			}
 			next, valid := readResize(req.Payload)
 			accept := req.Type == "window-change" && valid
 			if accept {
@@ -358,6 +457,20 @@ func terminalChanges(requests <-chan *ssh.Request) (<-chan terminalSize, <-chan 
 
 func startTerminal(channel ssh.Channel, changes <-chan terminalSize, disconnected <-chan struct{}, size terminalSize, run terminalRunner) error {
 	code, err := run(channel, size, changes, disconnected)
+	select {
+	case <-disconnected:
+		// RFC 4254 §6.10. A revoked shell was interrupted, not a
+		// successful exit. Agent commands retain their own nonzero status.
+		signal := struct {
+			Signal     string
+			CoreDumped bool
+			Error      string
+			Language   string
+		}{string(ssh.SIGHUP), false, terminalHangup, "zh-CN"}
+		_, sendErr := channel.SendRequest("exit-signal", false, ssh.Marshal(signal))
+		return sendErr
+	default:
+	}
 	if err != nil && code == 0 {
 		code = 1
 	}

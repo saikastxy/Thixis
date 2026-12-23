@@ -78,7 +78,7 @@ namespace LanDesktop.Controller
             return (string)value;
         }
 
-        private static object Transfer(string name, Dictionary<string, object> args, FileTransfer files)
+        private static object Transfer(string name, Dictionary<string, object> args, FileTransfer files, ViewerInputQueue inputs)
         {
             if (files == null || !files.AgentClient)
                 throw new InvalidOperationException("此桌面不支持 Agent 自动收发，请更新两端程序并重新连接。");
@@ -98,6 +98,7 @@ namespace LanDesktop.Controller
                 id = files.StartAgentFile(name == "desktop_upload_file", StringField(args, "local_path"),
                     StringField(args, "remote_path"), args.ContainsKey("summary") ? StringField(args, "summary") : "",
                     Object.Equals(verify, true), args.ContainsKey("expected_sha256") ? StringField(args, "expected_sha256") : null);
+                inputs.AgentObservation();
             }
             object status = files.AgentStatus(id, 2000);
             return new { structuredContent = status, content = new[] {
@@ -133,13 +134,14 @@ namespace LanDesktop.Controller
                     content = new[] { new { type = "text", text = address } } };
             }
             if (name == "desktop_upload_file" || name == "desktop_download_file" || name == "desktop_transfer_status")
-                return Transfer(name, arguments, files);
+                return Transfer(name, arguments, files, inputs);
             if (frame == null) throw new InvalidOperationException("正在等待被控端的首帧画面，请稍后重试。");
             Point point;
             switch (name)
             {
                 case "desktop_screenshot":
                     CheckFields(arguments);
+                    inputs.AgentObservation();
                     return Picture(frame, "screenshot", "");
                 case "desktop_click":
                     CheckFields(arguments, "x", "y", "button", "wait_for_change", "timeout_ms", "frame_width", "frame_height");
@@ -150,7 +152,10 @@ namespace LanDesktop.Controller
                     if (timeout < 100 || timeout > 5000) throw new ArgumentException("timeout_ms 范围为 100 至 5000。");
                     if ((arguments.ContainsKey("frame_width") || arguments.ContainsKey("frame_height")) &&
                         (Integer(arguments, "frame_width") != frame.Width || Integer(arguments, "frame_height") != frame.Height))
+                    {
+                        inputs.AgentObservation();
                         return Picture(frame, "resized", "画面尺寸已变，未点击。请按新画面重新定位。");
+                    }
                     point = Position(arguments, frame);
                     int button = Button(arguments);
                     var click = new[] {

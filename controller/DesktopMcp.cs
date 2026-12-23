@@ -94,7 +94,7 @@ namespace LanDesktop.Controller
                     new { session }, "session"),
                 new Tool("project_save_checkpoint", "Record completed work, changed files and the next step for other agents, up to 16 KiB.",
                     new { session, text, expected_version }, "session", "text", "expected_version"),
-                new Tool("desktop_sessions", "List authenticated hosts, permissions and separate desktop, project and terminal session IDs. Use the ID for the matching mode.",
+                new Tool("desktop_sessions", "List authenticated hosts, permissions and separate desktop, project and terminal session IDs. On reconnect look up the new session and address by device_id when present. Never replay an uncertain action.",
                     new { target }),
                 new Tool("terminal_run", "Run one command in a controller-authorized Thixis terminal or SSH login (mode terminal only). Each command starts a fresh shell. Returns stdout, stderr, exit_code and task_id. Poll terminal_output while running or more=true.",
                     new { session, command }, "session", "command"),
@@ -170,6 +170,7 @@ namespace LanDesktop.Controller
                     if (projectsOnly && !project) continue;
                     string mode = project ? "project" : Object.Equals(Field(info, "mode"), "terminal") ? "terminal" : "desktop";
                     sessions.Add(new { session = id, target = address, mode, hostname = Field(info, "hostname"),
+                        device_id = Field(info, "device_id"),
                         summary = Field(info, "summary"), next_step = Field(info, "next_step"),
                         trusted_controller = Object.Equals(Field(info, "trusted_controller"), true),
                         agent_files = Object.Equals(Field(info, "agent_files"), true),

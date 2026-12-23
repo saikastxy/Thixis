@@ -19,6 +19,8 @@ namespace LanDesktop.Direct
         private readonly CheckBox keep = new AcrylicCheckBox { Text = "停止桌面后继续共享项目", Anchor = AnchorStyles.Left };
         private readonly TextBox code = new TextBox { ReadOnly = true, AccessibleName = "项目码" };
         private readonly Label connections;
+        private readonly Label network;
+        private LanSubnet currentNetwork;
         private readonly ToolTip details = new ToolTip();
 
         public HostProjectWindow(LanSubnet local, ProjectSharing sharing, Action<bool> setLocalDialogOpen,
@@ -29,7 +31,9 @@ namespace LanDesktop.Direct
             this.setLocalDialogOpen = setLocalDialogOpen;
             this.acceptsInput = acceptsInput;
             this.acceptsManagementInput = acceptsManagementInput;
-            Card.Controls.Add(Caption("共享项目　·　" + Ipv4.Format(local.Address), true), 0, 0);
+            network = Caption("", true);
+            UpdateNetwork(local);
+            Card.Controls.Add(network, 0, 0);
             Card.Controls.Add(Actions(add, change, remove), 0, 2);
             Card.Controls.Add(Caption("项目码　·　更改清单或权限会断开项目连接并生成新码", true), 0, 3);
             var codeRow = Thixis.Row(100, -148);
@@ -82,7 +86,7 @@ namespace LanDesktop.Direct
                         Report("已断开项目连接并生成新项目码，桌面共享继续。");
                     }
                     else if (sharing.Server != null) sharing.Stop();
-                    else sharing.Start(local, false);
+                    else sharing.Start(currentNetwork, false);
                 }
                 catch (Exception ex) { Report("无法更新项目共享。" + ex.Message, true); }
             };
@@ -91,6 +95,12 @@ namespace LanDesktop.Direct
             FormClosed += delegate { sharing.Changed -= RefreshState; details.Dispose(); };
             ShowGrants(0);
             RefreshState();
+        }
+
+        internal void UpdateNetwork(LanSubnet local)
+        {
+            currentNetwork = local;
+            network.Text = "共享项目　·　" + Ipv4.Format(local.Address);
         }
 
         private bool ManagementAction()
@@ -176,7 +186,7 @@ namespace LanDesktop.Direct
             add.Enabled = grants.Count < 32;
             remove.Enabled = change.Enabled = index >= 0 && index < grants.Count;
             change.Text = index >= 0 && index < grants.Count && !grants[index].ReadOnly ? "设为只读" : "允许读写";
-            share.Enabled = !idle || grants.Count > 0;
+            share.Enabled = !idle || (!sharing.WithDesktop && grants.Count > 0);
             copy.Enabled = !idle;
             share.Text = sharing.WithDesktop ? "断开项目连接并重置项目码" : idle ? "开始项目共享" : "停止项目共享";
             share.Primary = idle;
@@ -209,6 +219,14 @@ namespace LanDesktop.Direct
             UpdateButtons();
             if (server == null)
             {
+                if (sharing.WithDesktop)
+                {
+                    Brand.State("已暂停", Thixis.Muted);
+                    connections.Text = "旧连接和项目码已失效，正在等待共享网络恢复。";
+                    details.SetToolTip(connections, "");
+                    Report("恢复后会生成新项目码，项目目录和读写权限保持不变。");
+                    return;
+                }
                 Brand.State("未共享", Thixis.Muted);
                 connections.Text = "持码者可从列表中选择项目。读写权限允许直接保存文件和交接记录。";
                 details.SetToolTip(connections, "");

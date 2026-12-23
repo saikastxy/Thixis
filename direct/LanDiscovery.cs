@@ -42,8 +42,26 @@ namespace LanDesktop.Direct
         private const int NonceLength = 16;
         private static readonly int NonceOffset = Magic.Length + 1;
         private static readonly int NameOffset = NonceOffset + NonceLength;
+        private const int HintLength = 32;
 
-        internal static byte[] NewQuery(DiscoveryMode mode = DiscoveryMode.CurrentDesktop)
+        // R and A carry a nonce-specific filter for a single running share. The hash
+        // of the TLS certificate is public. Only the authenticated TCP connection
+        // can establish identity, regardless of which addresses UDP returns.
+        private static byte[] Filter(byte[] packet, int length, byte[] hint)
+        {
+            using (var mac = new HMACSHA256(hint)) return mac.ComputeHash(packet, 0, length);
+        }
+
+        private static bool MatchesFilter(byte[] packet, int offset, byte[] hint)
+        {
+            if (hint == null || hint.Length != HintLength) return false;
+            byte[] expected = Filter(packet, offset, hint);
+            int diff = 0;
+            for (int i = 0; i < expected.Length; i++) diff |= packet[offset + i] ^ expected[i];
+            return diff == 0;
+        }
+
+        internal static byte[] NewQuery(DiscoveryMode mode = DiscoveryMode.CurrentDesktop, byte[] reconnectHint = null)
         {
             byte[] nonce = new byte[NonceLength];
             using (RandomNumberGenerator rng = RandomNumberGenerator.Create()) rng.GetBytes(nonce);
@@ -51,6 +69,13 @@ namespace LanDesktop.Direct
             Magic.CopyTo(query, 0);
             query[Magic.Length] = mode == DiscoveryMode.IndependentDesktop ? (byte)'I' : (byte)'Q';
             nonce.CopyTo(query, NonceOffset);
+            if (reconnectHint != null)
+            {
+                if (mode != DiscoveryMode.CurrentDesktop || reconnectHint.Length != HintLength)
+                    throw new ArgumentException("重连探测需要当前桌面共享的证书摘要。", "reconnectHint");
+                query[Magic.Length] = (byte)'R';
+                Filter(query, NameOffset, reconnectHint).CopyTo(query, NameOffset);
+            }
             return query;
         }
 
@@ -62,11 +87,14 @@ namespace LanDesktop.Direct
             return true;
         }
 
-        internal static bool IsQuery(byte[] packet, int length, DiscoveryMode mode = DiscoveryMode.CurrentDesktop)
+        internal static bool IsQuery(byte[] packet, int length, DiscoveryMode mode = DiscoveryMode.CurrentDesktop,
+            byte[] reconnectHint = null)
         {
-            if (length != PacketSize || !HasHeader(packet, length, mode == DiscoveryMode.IndependentDesktop ? 'I' : 'Q')) return false;
-            for (int i = NameOffset; i < length; i++) if (packet[i] != 0) return false;
-            return true;
+            if (length != PacketSize) return false;
+            bool reconnect = mode == DiscoveryMode.CurrentDesktop && HasHeader(packet, length, 'R');
+            if (!reconnect && !HasHeader(packet, length, mode == DiscoveryMode.IndependentDesktop ? 'I' : 'Q')) return false;
+            for (int i = NameOffset + (reconnect ? HintLength : 0); i < length; i++) if (packet[i] != 0) return false;
+            return !reconnect || MatchesFilter(packet, NameOffset, reconnectHint);
         }
 
         private static bool ValidName(string name)
@@ -86,26 +114,37 @@ namespace LanDesktop.Direct
             return true;
         }
 
-        internal static byte[] Reply(byte[] query, string name)
+        internal static byte[] Reply(byte[] query, string name, byte[] reconnectHint = null)
         {
             bool independent = query[Magic.Length] == (byte)'I';
+            bool reconnect = query[Magic.Length] == (byte)'R';
+            int trailer = reconnect ? HintLength : 0;
             if (independent && !ValidAccountAuthority(name))
                 throw new ArgumentException("此计算机名不能用作 Windows 本地账户的登录前缀。");
-            if (!ValidName(name) || Utf8.GetByteCount(name) > PacketSize - NameOffset) name = "Windows 设备";
+            if (!ValidName(name) || Utf8.GetByteCount(name) > PacketSize - NameOffset - trailer) name = "Windows 设备";
             byte[] encoded = Utf8.GetBytes(name);
-            byte[] response = new byte[NameOffset + encoded.Length];
+            byte[] response = new byte[NameOffset + encoded.Length + trailer];
             Array.Copy(query, response, NameOffset);
-            response[Magic.Length] = independent ? (byte)'D' : (byte)'H';
+            response[Magic.Length] = reconnect ? (byte)'A' : independent ? (byte)'D' : (byte)'H';
             encoded.CopyTo(response, NameOffset);
+            if (reconnect)
+                Filter(response, NameOffset + encoded.Length, reconnectHint).CopyTo(response, NameOffset + encoded.Length);
             return response;
         }
 
-        internal static DiscoveredHost ReadReply(byte[] packet, int length, byte[] query, IPAddress source)
+        internal static DiscoveredHost ReadReply(byte[] packet, int length, byte[] query, IPAddress source,
+            byte[] reconnectHint = null)
         {
             bool independent = query[Magic.Length] == (byte)'I';
+            bool reconnect = query[Magic.Length] == (byte)'R';
             bool windowsAccounts = independent && HasHeader(packet, length, 'D');
-            if (!windowsAccounts && !HasHeader(packet, length, independent ? 'L' : 'H')) return null;
+            if (!windowsAccounts && !HasHeader(packet, length, reconnect ? 'A' : independent ? 'L' : 'H')) return null;
             for (int i = NonceOffset; i < NameOffset; i++) if (packet[i] != query[i]) return null;
+            if (reconnect)
+            {
+                length -= HintLength;
+                if (length <= NameOffset || !MatchesFilter(packet, length, reconnectHint)) return null;
+            }
             try
             {
                 string name = Utf8.GetString(packet, NameOffset, length - NameOffset);
@@ -135,9 +174,10 @@ namespace LanDesktop.Direct
             return false;
         }
 
-        public static IDisposable Listen(LanSubnet local, DiscoveryMode mode = DiscoveryMode.CurrentDesktop)
+        public static IDisposable Listen(LanSubnet local, DiscoveryMode mode = DiscoveryMode.CurrentDesktop,
+            byte[] reconnectHint = null)
         {
-            return new Responder(local, mode);
+            return new Responder(local, mode, reconnectHint);
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -207,15 +247,17 @@ namespace LanDesktop.Direct
         {
             private readonly LanSubnet local;
             private readonly DiscoveryMode mode;
+            private readonly byte[] reconnectHint;
             private readonly Socket receiver = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
             private readonly object sendGate = new object();
             private readonly string name;
             private volatile bool stopped;
 
-            public Responder(LanSubnet local, DiscoveryMode mode)
+            public Responder(LanSubnet local, DiscoveryMode mode, byte[] reconnectHint)
             {
                 this.local = local;
                 this.mode = mode;
+                this.reconnectHint = reconnectHint == null ? null : (byte[])reconnectHint.Clone();
                 try
                 {
                     if (local == null) throw new ArgumentNullException("local");
@@ -251,8 +293,8 @@ namespace LanDesktop.Direct
                         IPPacketInformation info;
                         int size = receiver.ReceiveMessageFrom(buffer, 0, buffer.Length, ref flags, ref source, out info);
                         IPEndPoint peer = (IPEndPoint)source;
-                        if ((flags & SocketFlags.Truncated) != 0 || !IsQuery(buffer, size, mode) ||
-                            !IsLocalQuery(local, info.Interface, info.Address, peer)) continue;
+                        if ((flags & SocketFlags.Truncated) != 0 || !IsLocalQuery(local, info.Interface, info.Address, peer) ||
+                            !IsQuery(buffer, size, mode, reconnectHint)) continue;
                         if (window.ElapsedMilliseconds >= 1000)
                         {
                             window.Restart();
@@ -276,7 +318,7 @@ namespace LanDesktop.Direct
                         lock (sendGate)
                         {
                             if (stopped) return;
-                            SendFrom(receiver, local.Address, local.InterfaceIndex, Reply(buffer, name), peer);
+                            SendFrom(receiver, local.Address, local.InterfaceIndex, Reply(buffer, name, reconnectHint), peer);
                         }
                     }
                     catch (ObjectDisposedException) { return; }
@@ -305,27 +347,65 @@ namespace LanDesktop.Direct
             public readonly byte[] Query;
             public readonly int Port;
             public readonly Socket Socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            private readonly bool reconnect;
 
-            public Probe(LanSubnet local, DiscoveryMode mode)
+            public Probe(LanSubnet local, DiscoveryMode mode, byte[] reconnectHint)
             {
                 Local = local;
-                Query = NewQuery(mode);
                 Port = ServicePort(mode);
+                reconnect = reconnectHint != null;
                 try
                 {
+                    Query = NewQuery(mode, reconnectHint);
                     Socket.EnableBroadcast = true;
                     Socket.Ttl = 1;
+                    if (reconnect) Socket.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.PacketInformation, true);
                     Socket.Bind(Endpoint(local.Address, 0));
                     Send();
                 }
                 catch { Dispose(); throw; }
             }
 
-            public void Send() { Socket.SendTo(Query, Endpoint(Local.Broadcast, Port)); }
+            public void Send()
+            {
+                IPEndPoint broadcast = Endpoint(Local.Broadcast, Port);
+                if (reconnect) SendFrom(Socket, Local.Address, Local.InterfaceIndex, Query, broadcast);
+                else Socket.SendTo(Query, broadcast);
+            }
+
+            public int Receive(byte[] buffer, ref EndPoint source)
+            {
+                if (!reconnect) return Socket.ReceiveFrom(buffer, ref source);
+                SocketFlags flags = SocketFlags.None;
+                IPPacketInformation info;
+                int size = Socket.ReceiveMessageFrom(buffer, 0, buffer.Length, ref flags, ref source, out info);
+                if ((flags & SocketFlags.Truncated) != 0 || info.Interface != Local.InterfaceIndex ||
+                    info.Address == null || Ipv4.Read(info.Address) != Local.Address) return 0;
+                return size;
+            }
             public void Dispose() { Socket.Close(); }
         }
 
         public static List<DiscoveredHost> Search(DiscoveryMode mode = DiscoveryMode.CurrentDesktop)
+        {
+            return Search(mode, null, null);
+        }
+
+        internal static List<DiscoveredHost> SearchReconnect(LanSubnet local, byte[] reconnectHint)
+        {
+            if (local == null) throw new ArgumentNullException("local");
+            if (reconnectHint == null || reconnectHint.Length != HintLength)
+                throw new ArgumentException("重连探测需要当前桌面共享的证书摘要。", "reconnectHint");
+            return Search(DiscoveryMode.CurrentDesktop, local, reconnectHint);
+        }
+
+        internal static bool SameBinding(LanSubnet selected, LanSubnet available)
+        {
+            return selected.InterfaceIndex == available.InterfaceIndex && selected.Address == available.Address &&
+                selected.Mask == available.Mask;
+        }
+
+        private static List<DiscoveredHost> Search(DiscoveryMode mode, LanSubnet selected, byte[] reconnectHint)
         {
             NetworkSnapshot network = NetworkSnapshot.Read();
             List<Probe> probes = new List<Probe>();
@@ -334,16 +414,22 @@ namespace LanDesktop.Direct
             {
                 foreach (LanSubnet subnet in network.Subnets)
                 {
-                    try { probes.Add(new Probe(subnet, mode)); }
+                    if (selected != null && !SameBinding(selected, subnet)) continue;
+                    try { probes.Add(new Probe(subnet, mode, reconnectHint)); }
                     catch (SocketException) { } // A disconnected adapter must not hide hosts on other adapters.
+                    if (selected != null) break;
                 }
+                // Do not silently broaden a reconnect search when the selected interface disappears.
+                if (selected != null && probes.Count == 0) return new List<DiscoveredHost>();
                 if (probes.Count == 0) throw new InvalidOperationException("没有可用于查找设备的直连私有 IPv4 网卡。");
                 byte[] buffer = new byte[PacketSize + 1];
                 Stopwatch elapsed = Stopwatch.StartNew();
+                int duration = selected == null ? 1500 : 1000;
+                int retryAfter = selected == null ? 600 : 450;
                 bool retried = false;
-                while (elapsed.ElapsedMilliseconds < 1500 && hosts.Count < 128)
+                while (elapsed.ElapsedMilliseconds < duration && hosts.Count < 128)
                 {
-                    bool retry = !retried && elapsed.ElapsedMilliseconds >= 600;
+                    bool retry = !retried && elapsed.ElapsedMilliseconds >= retryAfter;
                     if (retry) retried = true;
                     foreach (Probe probe in probes)
                     {
@@ -354,11 +440,11 @@ namespace LanDesktop.Direct
                             for (int i = 0; i < 32 && hosts.Count < 128 && probe.Socket.Poll(0, SelectMode.SelectRead); i++)
                             {
                                 EndPoint source = new IPEndPoint(IPAddress.Any, 0);
-                                int size = probe.Socket.ReceiveFrom(buffer, ref source);
+                                int size = probe.Receive(buffer, ref source);
                                 IPEndPoint peer = (IPEndPoint)source;
                                 if (peer.Port != probe.Port) continue;
                                 uint address = Ipv4.Read(peer.Address);
-                                DiscoveredHost host = ReadReply(buffer, size, probe.Query, peer.Address);
+                                DiscoveredHost host = ReadReply(buffer, size, probe.Query, peer.Address, reconnectHint);
                                 if (host != null && !hosts.ContainsKey(address) && network.CanConnectVia(address, probe.Local))
                                     hosts.Add(address, host);
                             }
@@ -366,6 +452,7 @@ namespace LanDesktop.Direct
                         catch (SocketException) { } // Includes oversized or truncated datagrams.
                         if (hosts.Count >= 128) break;
                     }
+                    if (selected != null && hosts.Count != 0) break;
                     Thread.Sleep(10);
                 }
             }

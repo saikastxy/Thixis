@@ -53,6 +53,44 @@ internal static class FileWindowTests
     private static extern bool SetThreadDesktop(IntPtr desktop);
     [DllImport("user32.dll")]
     private static extern bool CloseDesktop(IntPtr desktop);
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetActiveWindow();
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")]
+    private static extern int GetWindowLong(IntPtr window, int index);
+    [DllImport("user32.dll")]
+    private static extern IntPtr SendMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
+
+    // Runs only on the private test desktop, alongside the receive dialog.
+    private static void TestActivityOverlay()
+    {
+        IntPtr before = GetActiveWindow();
+        using (var overlay = new DesktopEdgeOverlay())
+        {
+            var strips = (NativeWindow[])typeof(DesktopEdgeOverlay).GetField("strips", Private).GetValue(overlay);
+            overlay.Update(new DesktopPresence(3, 0, 0, 0));
+            Check(strips.All(s => s == null), "an idle connection must not open an overlay");
+            overlay.Update(new DesktopPresence(3, 1, 3, 0));
+            Check(strips.Length == 4 && strips.All(s => s != null && IsWindowVisible(s.Handle)),
+                "four visible edge strips");
+            IntPtr[] handles = strips.Select(s => s.Handle).ToArray();
+            foreach (IntPtr handle in handles)
+            {
+                // NOACTIVATE | LAYERED | TOOLWINDOW | TRANSPARENT | TOPMOST
+                Check((GetWindowLong(handle, -20) & 0x080800a8) == 0x080800a8 &&
+                    SendMessage(handle, 0x84, IntPtr.Zero, IntPtr.Zero).ToInt64() == -1 &&
+                    SendMessage(handle, 0x21, IntPtr.Zero, IntPtr.Zero).ToInt64() == 3,
+                    "overlay cannot take focus or consume clicks");
+            }
+            overlay.Update(new DesktopPresence(1, 0, 1, 0));
+            Check(handles.SequenceEqual(strips.Select(s => s.Handle)) && GetActiveWindow() == before,
+                "roster changes update existing windows without activating them");
+            overlay.Update(null);
+            Check(strips.All(s => s == null) && handles.All(h => !IsWindowVisible(h)),
+                "disconnect destroys the overlay");
+        }
+    }
 
     private static void CheckCursor(Button accept, HostWindow owner)
     {
@@ -231,6 +269,7 @@ internal static class FileWindowTests
             Check(host.Enabled && !form.Modal && host.TransferWindowHandle == form.Handle,
                 "the Host receive form leaves the shared desktop interactive");
             Check(OpenHostFiles(host) == form, "opening the Host shortcut twice reuses the same window");
+            TestActivityOverlay();
             CheckCursor(accept, host);
             accept.PerformClick();
             Check(hostFiles.IncomingOffer != null && name.Enabled && accept.Enabled,

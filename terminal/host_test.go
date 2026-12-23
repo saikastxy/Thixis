@@ -29,13 +29,18 @@ func testHost(t *testing.T, run terminalRunner) (string, context.CancelFunc) {
 
 func testTerminalListener(t *testing.T, ctx context.Context, stop context.CancelFunc, pairing terminalAcceptor, run terminalRunner) string {
 	t.Helper()
+	return testServiceListener(t, ctx, stop, terminalService{pairing: pairing, log: io.Discard}, run)
+}
+
+func testServiceListener(t *testing.T, ctx context.Context, stop context.CancelFunc, service terminalService, run terminalRunner) string {
+	t.Helper()
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	ended := make(chan error, 1)
 	go func() {
-		ended <- listenForTerminals(ctx, listener, pairing, net.IP.IsLoopback, run)
+		ended <- service.listen(ctx, listener, net.IP.IsLoopback, run)
 	}()
 	t.Cleanup(func() {
 		stop()
@@ -53,12 +58,17 @@ func testTerminalListener(t *testing.T, ctx context.Context, stop context.Cancel
 
 func testConnect(t *testing.T, address, code string) (*ssh.Client, error) {
 	t.Helper()
+	return testClient(t, address, code, pairedClientConfig)
+}
+
+func testClient(t *testing.T, address, code string, configure func(io.ReadWriter, []byte) (*ssh.ClientConfig, error)) (*ssh.Client, error) {
+	t.Helper()
 	raw, err := net.DialTimeout("tcp4", address, time.Second)
 	if err != nil {
 		return nil, err
 	}
 	raw.SetDeadline(time.Now().Add(5 * time.Second))
-	cfg, err := pairedClientConfig(raw, []byte(code))
+	cfg, err := configure(raw, []byte(code))
 	if err != nil {
 		raw.Close()
 		return nil, err
@@ -224,6 +234,12 @@ func TestHostInteractiveResizeAndExitStatus(t *testing.T) {
 	exit, ok := session.Wait().(*ssh.ExitError)
 	if !ok || exit.ExitStatus() != 7 || output.String() != "120 x 44" {
 		t.Fatalf("exit=%v output=%q", exit, output.String())
+	}
+	if status, _, notify := terminalFailure(exit, false); status != 7 || !notify {
+		t.Fatal("a nonzero exit was mistaken for a revoked terminal")
+	}
+	if status, message, notify := terminalFailure(exit, true); status != 7 || notify || message != "" {
+		t.Fatal("changed Agent command exit status or stderr")
 	}
 }
 

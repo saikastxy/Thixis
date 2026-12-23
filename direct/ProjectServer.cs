@@ -31,6 +31,7 @@ namespace LanDesktop.Direct
         }
 
         private readonly LanSubnet local;
+        private readonly string network;
         private volatile GrantSet grants;
         private readonly TcpListener listener;
         private readonly X509Certificate2 certificate;
@@ -57,9 +58,12 @@ namespace LanDesktop.Direct
             }
         }
 
-        public ProjectServer(LanSubnet local, IEnumerable<ProjectFiles> projects)
+        public ProjectServer(LanSubnet local, IEnumerable<ProjectFiles> projects, string requiredNetwork = null)
         {
             this.local = local;
+            network = TrustedNetwork.Read(local);
+            if (requiredNetwork != null && network != requiredNetwork)
+                throw new InvalidOperationException("无法核对项目共享网络。");
             grants = new GrantSet(projects);
             bool first;
             instance = new Mutex(false, HostDesktop.SharePrefix + "ProjectShare", out first);
@@ -97,6 +101,7 @@ namespace LanDesktop.Direct
         private bool Authorized(uint address, GrantSet snapshot)
         {
             return HostDesktop.Available() && NetworkSnapshot.Read().CanConnectVia(address, local) &&
+                (network == null || network == TrustedNetwork.Read(local)) &&
                 !stopped && grants == snapshot;
         }
 

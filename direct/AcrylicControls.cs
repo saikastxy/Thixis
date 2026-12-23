@@ -67,12 +67,38 @@ namespace LanDesktop.Direct
         }
     }
 
+    // Keep pointer and keyboard feedback consistent without replacing the
+    // native ButtonBase handling of clicks, focus, or radio groups.
+    internal sealed class ButtonFeedback
+    {
+        private readonly Tween hover, press;
+        public float Hover { get { return hover.Value; } }
+        public float Press { get { return press.Value; } }
+
+        public ButtonFeedback(ButtonBase button)
+        {
+            hover = new Tween(button, 130);
+            press = new Tween(button, 85);
+            button.MouseEnter += delegate { hover.To(1); };
+            button.MouseLeave += delegate { hover.To(0); press.To(0); };
+            button.MouseDown += delegate(object sender, MouseEventArgs e) {
+                if (e.Button == MouseButtons.Left) press.To(1);
+            };
+            button.MouseUp += delegate { press.To(0); };
+            button.MouseCaptureChanged += delegate { if (!button.Capture) press.To(0); };
+            button.KeyDown += delegate(object sender, KeyEventArgs e) { if (e.KeyData == Keys.Space) press.To(1); };
+            button.KeyUp += delegate(object sender, KeyEventArgs e) { if (e.KeyCode == Keys.Space) press.To(0); };
+            button.LostFocus += delegate { press.To(0); };
+            button.EnabledChanged += delegate { if (!button.Enabled) { hover.To(0); press.To(0); } };
+        }
+    }
+
     internal sealed class AcrylicButton : Button
     {
         public bool Primary { get; set; }
         public bool Danger { get; set; }
         public Glyph Symbol;
-        private readonly Tween hover, press;
+        private readonly ButtonFeedback feedback;
         public AcrylicButton() : this("", Glyph.None, false) { }
         public AcrylicButton(string text, Glyph icon, bool primary = false)
         {
@@ -87,14 +113,7 @@ namespace LanDesktop.Direct
             BackColor = Color.Transparent;
             DoubleBuffered = true;
             Cursor = Cursors.Hand;
-            hover = new Tween(this, 150);
-            press = new Tween(this, 100);
-            MouseEnter += delegate { hover.To(1); };
-            MouseLeave += delegate { hover.To(0); press.To(0); };
-            MouseDown += delegate(object sender, MouseEventArgs e) { if (e.Button == MouseButtons.Left) press.To(1); };
-            MouseUp += delegate { press.To(0); };
-            MouseCaptureChanged += delegate { if (!Capture) press.To(0); };
-            EnabledChanged += delegate { if (!Enabled) { hover.To(0); press.To(0); } };
+            feedback = new ButtonFeedback(this);
         }
 
         public override Size GetPreferredSize(Size proposedSize)
@@ -106,19 +125,52 @@ namespace LanDesktop.Direct
                 Math.Max(size.Height, Font.Height + (int)(15 * scale)));
         }
 
+        // The button, selected segment, and switch thumb share a hairline
+        // edge and a short shadow. Pressing a control flattens its shadow.
+        internal static void DrawFace(Graphics g, RectangleF box, float radius, Color fill,
+            Color border, bool enabled, float pressed)
+        {
+            if (box.Width <= 0 || box.Height <= 0) return;
+            float s = g.DpiX / 96f;
+            if (!enabled || SystemInformation.HighContrast)
+            {
+                Art.Tile(g, box, radius, fill, border, s);
+                return;
+            }
+            var shadow = box;
+            shadow.Offset(0, (1 - pressed) * 1.25f * s);
+            Art.Tile(g, shadow, radius, Color.FromArgb(Thixis.Dark ? 55 : 24, Color.Black), Color.Transparent, 0);
+            using (var shape = Art.Round(box, radius))
+            using (var face = new LinearGradientBrush(box, Art.Mix(fill, Color.White, .04f),
+                Art.Mix(fill, Color.Black, .025f), LinearGradientMode.Vertical))
+            using (var edge = new Pen(border, s))
+            {
+                g.FillPath(face, shape);
+                g.DrawPath(edge, shape);
+            }
+        }
+
+        internal static void DrawFocus(Graphics g, RectangleF box, float radius)
+        {
+            float s = g.DpiX / 96f;
+            Color ring = SystemInformation.HighContrast ? SystemColors.Highlight : Color.FromArgb(190, Thixis.Teal);
+            Art.Tile(g, RectangleF.Inflate(box, 1.25f * s, 1.25f * s), radius + 1.25f * s,
+                Color.Transparent, ring, 1.75f * s);
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
             float s = g.DpiX / 96f;
-            float offset = s * (1.5f + press.Value * 1.6f);
+            float offset = 2.5f * s;
             if (Width <= offset * 2 || Height <= offset * 2) return;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            float h = hover.Value;
+            float h = feedback.Hover, p = feedback.Press;
             var box = new RectangleF(offset, offset, Width - offset * 2, Height - offset * 2);
             Color fill, ink, border;
             if (SystemInformation.HighContrast)
             {
-                bool highlight = Enabled && Primary;
+                bool highlight = Enabled && (Primary || p > 0);
                 fill = highlight ? SystemColors.Highlight : SystemColors.Control;
                 ink = !Enabled ? SystemColors.GrayText : highlight ? SystemColors.HighlightText : SystemColors.ControlText;
                 border = highlight ? SystemColors.Highlight : ink;
@@ -132,34 +184,37 @@ namespace LanDesktop.Direct
             else if (Primary)
             {
                 // Darken the light theme's teal slightly for white text.
-                fill = border = Thixis.Dark ? Art.Mix(Thixis.Teal, Color.White, .12f * h)
-                    : Art.Mix(Thixis.Teal, Color.Black, .04f + .1f * h);
+                fill = Thixis.Dark ? Art.Mix(Thixis.Teal, Color.White, .12f * h)
+                    : Art.Mix(Thixis.Teal, Color.Black, .06f + .06f * h);
+                fill = Art.Mix(fill, Color.Black, .13f * p);
+                border = Art.Mix(fill, Color.Black, .12f);
                 ink = Thixis.Dark ? Art.Ink : Color.White;
             }
             else
             {
-                ink = Danger ? Thixis.Alert : Thixis.Ink;
-                fill = Art.Mix(Thixis.Card, Thixis.Selection, h);
-                border = Danger ? Art.Mix(Thixis.Focus, ink, h) : Art.Mix(Thixis.Line, Thixis.Focus, h);
+                ink = Danger ? (Thixis.Dark ? Color.FromArgb(255, 186, 181) : Color.FromArgb(175, 35, 38)) : Thixis.Ink;
+                fill = Art.Mix(Thixis.Dark ? Art.Gray(68) : Color.White, Thixis.Ink, .05f * h);
+                fill = Art.Mix(fill, Color.Black, (Thixis.Dark ? .20f : .09f) * p);
+                border = Art.Mix(Thixis.Dark ? Art.Gray(90) : Art.Gray(210), Thixis.Focus, h * .48f);
             }
-            float radius = 5 * s;
-            Art.Tile(g, box, radius, fill, border, s);
-            if (Focused && ShowFocusCues)
-                Art.Tile(g, RectangleF.Inflate(box, -3 * s, -3 * s), radius - 2 * s, Color.Transparent, ink, s);
+            float radius = Math.Min(10 * s, box.Height * .26f);
+            DrawFace(g, box, radius, fill, border, Enabled, p);
+            if (Focused && ShowFocusCues) DrawFocus(g, box, radius);
             DrawCaption(g, ClientRectangle, Text, Font, Symbol, ink);
         }
 
-        internal static void DrawCaption(Graphics g, Rectangle box, string text, Font font, Glyph symbol, Color ink)
+        internal static void DrawCaption(Graphics g, Rectangle box, string text, Font font, Glyph symbol, Color ink,
+            Color? iconColor = null)
         {
             float s = g.DpiX / 96f;
             var flags = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix |
                 TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter;
             int width = TextRenderer.MeasureText(g, text, font, new Size(Int32.MaxValue, Int32.MaxValue),
                 TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix).Width;
-            int icon = symbol == Glyph.None ? 0 : (int)(26 * s);
+            int icon = symbol == Glyph.None ? 0 : (int)((String.IsNullOrEmpty(text) ? 19 : 26) * s);
             int x = Math.Max(box.X + (int)(4 * s), box.X + (box.Width - width - icon) / 2);
             if (icon != 0)
-                Art.Icon(g, symbol, x, box.Y + box.Height / 2f - 9.5f * s, 19 * s, ink);
+                Art.Icon(g, symbol, x, box.Y + box.Height / 2f - 9.5f * s, 19 * s, iconColor ?? ink);
             int available = Math.Max(1, box.Right - x - icon - (int)(3 * s));
             if (available >= width) flags &= ~TextFormatFlags.EndEllipsis;
             TextRenderer.DrawText(g, text, font, new Rectangle(x + icon, box.Top, available, box.Height), ink, flags);
@@ -169,6 +224,7 @@ namespace LanDesktop.Direct
     internal sealed class AcrylicCheckBox : CheckBox
     {
         private readonly Tween progress;
+        private readonly ButtonFeedback feedback;
         public AcrylicCheckBox()
         {
             SetStyle(ControlStyles.Opaque, false);
@@ -176,6 +232,7 @@ namespace LanDesktop.Direct
             DoubleBuffered = true;
             AutoSize = true;
             Cursor = Cursors.Hand;
+            feedback = new ButtonFeedback(this);
             progress = new Tween(this, 160);
             CheckedChanged += delegate { progress.To(Checked ? 1 : 0); };
         }
@@ -191,18 +248,34 @@ namespace LanDesktop.Direct
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             float y = Height / 2f;
-            float t = progress.Value;
-            Art.Tile(g, new RectangleF(s, y - 9 * s, 32 * s, 18 * s), 4 * s,
-                Art.Mix(Thixis.Dark ? Thixis.Line : Thixis.Selection, Thixis.Accent, t),
-                Art.Mix(Thixis.Dark ? Thixis.Muted : Art.Gray(155), Thixis.Accent, t), s);
-            Color knob = Thixis.Dark ? Art.Mix(Thixis.Ink, Art.Ink, t) : Color.White;
-            Art.Tile(g, new RectangleF((3 + 14 * t) * s, y - 7 * s, 14 * s, 14 * s), 2 * s,
-                knob, Color.FromArgb(52, Art.Ink), s);
+            float t = progress.Value, p = feedback.Press;
+            var track = new RectangleF(2.5f * s, y - 9 * s, 32 * s, 18 * s);
+            Color fill, edge, knob, ink;
+            if (SystemInformation.HighContrast)
+            {
+                t = Checked ? 1 : 0;
+                ink = Enabled ? SystemColors.ControlText : SystemColors.GrayText;
+                fill = Checked && Enabled ? SystemColors.Highlight : SystemColors.Control;
+                knob = edge = Checked && Enabled ? SystemColors.HighlightText : ink;
+            }
+            else
+            {
+                fill = Art.Mix(Art.Gray(Thixis.Dark ? 96 : 186), Thixis.Teal, t);
+                fill = Enabled ? Art.Mix(fill, Thixis.Ink, .08f * feedback.Hover + .12f * p)
+                    : Art.Mix(fill, Thixis.Card, .55f);
+                edge = Color.FromArgb(Thixis.Dark ? 38 : 25, Thixis.Ink);
+                knob = Enabled ? Color.White : Art.Gray(Thixis.Dark ? 145 : 246);
+                ink = Enabled ? Thixis.Ink : Thixis.Muted;
+            }
+            Art.Tile(g, track, track.Height / 2, fill, edge, s);
+            var thumb = new RectangleF(track.X + (1.5f + 14 * t) * s, y - 7.5f * s, 15 * s, 15 * s);
+            AcrylicButton.DrawFace(g, thumb, thumb.Height / 2, knob,
+                SystemInformation.HighContrast ? knob : Color.FromArgb(35, Color.Black), Enabled, p);
+            if (Focused && ShowFocusCues) AcrylicButton.DrawFocus(g, track, track.Height / 2);
             int label = (int)(41 * s);
             var box = new Rectangle(label, 0, Width - label, Height);
-            TextRenderer.DrawText(g, Text, Font, box, Enabled ? Thixis.Ink : Thixis.Muted,
+            TextRenderer.DrawText(g, Text, Font, box, ink,
                 TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter);
-            if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(g, box);
         }
     }
 
@@ -210,25 +283,42 @@ namespace LanDesktop.Direct
     {
         private sealed class Option : RadioButton
         {
-            public Glyph Symbol;
+            private readonly Glyph symbol;
+            private readonly ButtonFeedback feedback;
             public Option(string label, Glyph glyph)
             {
                 Text = label;
-                Symbol = glyph;
+                symbol = glyph;
                 Dock = DockStyle.Fill;
                 Cursor = Cursors.Hand;
                 Margin = Padding.Empty;
                 SetStyle(ControlStyles.Opaque, false);
                 BackColor = Color.Transparent;
                 DoubleBuffered = true;
+                feedback = new ButtonFeedback(this);
             }
             protected override void OnPaint(PaintEventArgs e)
             {
-                Color color = Enabled && Checked ? Thixis.Ink : Thixis.Muted;
-                if (SystemInformation.HighContrast && Enabled && Checked) color = SystemColors.HighlightText;
-                AcrylicButton.DrawCaption(e.Graphics, ClientRectangle, Text, Font, Symbol, color);
-                if (Focused && ShowFocusCues)
-                    ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(ClientRectangle, -7, -5));
+                Graphics g = e.Graphics;
+                float s = g.DpiX / 96f;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                var box = new RectangleF(4 * s, 4 * s, Width - 8 * s, Height - 8 * s);
+                Color ink, icon;
+                if (SystemInformation.HighContrast)
+                {
+                    ink = icon = !Enabled ? SystemColors.GrayText :
+                        Checked ? SystemColors.HighlightText : SystemColors.ControlText;
+                }
+                else
+                {
+                    float h = feedback.Hover, p = feedback.Press;
+                    if (Enabled && (h > 0 || p > 0))
+                        Art.Tile(g, box, 8 * s, Color.FromArgb((int)(10 * h + 20 * p), Thixis.Ink), Color.Transparent, 0);
+                    ink = !Enabled ? Thixis.Muted : Checked ? Thixis.Ink : Art.Mix(Thixis.Muted, Thixis.Ink, h);
+                    icon = Enabled && Checked ? Thixis.Teal : ink;
+                }
+                AcrylicButton.DrawCaption(g, ClientRectangle, Text, Font, symbol, ink, icon);
+                if (Focused && ShowFocusCues) AcrylicButton.DrawFocus(g, box, 8 * s);
             }
         }
 
@@ -246,7 +336,7 @@ namespace LanDesktop.Direct
             Second = new Option(second, b);
             Controls.Add(First, 0, 0);
             Controls.Add(Second, 1, 0);
-            slide = new Tween(this, 240);
+            slide = new Tween(this, 185);
             First.CheckedChanged += delegate { slide.To(First.Checked ? 0 : 1); };
             First.Checked = true;
         }
@@ -257,16 +347,16 @@ namespace LanDesktop.Direct
             Graphics g = e.Graphics;
             float s = g.DpiX / 96f;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            Art.Tile(g, new RectangleF(s, s, Width - 2 * s, Height - 2 * s), 6 * s,
-                Thixis.Dark ? Thixis.Input : Art.Gray(241), Thixis.Line, s);
-            float x = 5 * s + (Width / 2f - 2 * s) * slide.Value;
-            var tab = new RectangleF(x, 5 * s, Width / 2f - 8 * s, Height - 10 * s);
-            bool highlight = Enabled && SystemInformation.HighContrast;
-            Color fill = highlight ? SystemColors.Highlight : Thixis.Dark ? Thixis.Selection : Thixis.Card;
-            Art.Tile(g, tab, 4 * s, fill, highlight ? fill : Thixis.Line, s);
-            Color marker = !Enabled ? Thixis.Muted : highlight ? SystemColors.HighlightText : Thixis.Teal;
-            using (var dot = new SolidBrush(marker))
-                g.FillEllipse(dot, x + 13 * s, Height / 2f - 3 * s, 6 * s, 6 * s);
+            bool contrast = SystemInformation.HighContrast;
+            Color track = contrast ? SystemColors.Control : Art.Gray(Thixis.Dark ? 25 : 235);
+            Color edge = contrast ? SystemColors.ControlText : Color.FromArgb(20, Thixis.Ink);
+            Art.Tile(g, new RectangleF(s, s, Width - 2 * s, Height - 2 * s), 11 * s, track, edge, s);
+            float x = 4 * s + Width / 2f * slide.Value;
+            var tab = new RectangleF(x, 4 * s, Width / 2f - 8 * s, Height - 8 * s);
+            Color fill = Thixis.Dark ? Art.Gray(74) : Color.White;
+            if (!Enabled) fill = Art.Mix(fill, track, .45f);
+            if (contrast) fill = Enabled ? SystemColors.Highlight : SystemColors.Control;
+            AcrylicButton.DrawFace(g, tab, 8 * s, fill, contrast ? SystemColors.Highlight : edge, Enabled, 0);
         }
     }
 

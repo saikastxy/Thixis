@@ -137,6 +137,8 @@ internal static class ProjectTests
     private static ProjectFiles PickFolder(LanSubnet local, ProjectSharing sharing, HostShare desktop,
         Stream tls, string root)
     {
+        DesktopProtocol.WriteInput(tls, new DesktopInput(InputKind.ButtonDown, 12, 34, 1));
+        Check(HostInput.Received.WaitOne(5000), "paired viewer begins a click");
         DesktopProtocol.WriteInput(tls, new DesktopInput(InputKind.ButtonUp, 12, 34, 1));
         Check(HostInput.Received.WaitOne(5000), "paired viewer click");
         IntPtr tag = HostInput.LastMessageTag;
@@ -272,6 +274,25 @@ internal static class ProjectTests
             var running = sharing.Server;
             sharing.Stop();
             Check(running.Stopped && !sharing.WithDesktop && !sharing.KeepAfterDesktop, "full shutdown overrides keep");
+
+            sharing.Start(local, true);
+            var before = sharing.Server;
+            var grants = sharing.Projects;
+            sharing.RebindDesktop(null);
+            sharing.ForgetProjects();
+            Check(before.Stopped && sharing.WithDesktop && sharing.Server == null && sharing.Projects == grants,
+                "network suspension closes project connections but keeps grants");
+            bool refused = false;
+            try { sharing.RebindDesktop(local, "other-network"); }
+            catch (InvalidOperationException) { refused = true; }
+            Check(refused && sharing.Server == null, "no project listener on an unverified network");
+            sharing.RebindDesktop(local, TrustedNetwork.Profile);
+            Check(sharing.Server != null && sharing.Server.Code != before.Code && sharing.Projects == grants,
+                "network recovery rotates the project code without adding permissions");
+            sharing.RebindDesktop(null);
+            sharing.EndDesktop();
+            sharing.RebindDesktop(local, TrustedNetwork.Profile);
+            Check(!sharing.WithDesktop && sharing.Server == null, "stop while offline cancels project rebind");
         }
     }
 

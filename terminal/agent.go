@@ -21,7 +21,7 @@ func validCommand(s string) bool {
 
 // One private stdin message from Controller. Neither the code nor the command
 // appears in the helper's arguments. The user-facing terminal retains its PTY.
-func runAgentClient(address string) error {
+func runAgentClient(address string, attached bool) error {
 	var request struct {
 		Code, Command, HostPin string
 		Identity               []byte
@@ -39,7 +39,7 @@ func runAgentClient(address string) error {
 	if request.Identity != nil {
 		defer clear(request.Identity)
 		ip = net.ParseIP(address)
-		if ip.To4() == nil || !ip.IsPrivate() || len(secret) != 0 || first && request.Command != "hostname" {
+		if attached || ip.To4() == nil || !ip.IsPrivate() || len(secret) != 0 || first && request.Command != "hostname" {
 			return errors.New("无效的终端授权请求")
 		}
 		config, err = directConfig(request.Identity, &request.HostPin)
@@ -52,7 +52,7 @@ func runAgentClient(address string) error {
 	if err != nil {
 		return err
 	}
-	return withTerminal(ip, config, secret, func(tcp net.Conn, client *ssh.Client) error {
+	return withTerminal(ip, config, secret, attached, func(tcp net.Conn, client *ssh.Client) error {
 		if first {
 			fmt.Fprintln(os.Stdout, request.HostPin)
 		}

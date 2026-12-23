@@ -12,11 +12,27 @@ namespace LanDesktop.Controller
     {
         public static bool Open(Form owner, string initialAddress, bool fixedAddress = false)
         {
-            using (var dialog = new TerminalPairingDialog(initialAddress, fixedAddress,
-                target => DesktopViewer.FindTrusted(target) != null))
+            // Two windows can target the same IP with distinct lifetimes. Bind
+            // the toolbar to its own desktop, and keep the dialog's selected grant.
+            DesktopViewer selected = null;
+            DesktopAttachment selectedGrant = null;
+            var original = fixedAddress ? owner as DesktopViewer : null;
+            var originalGrant = original == null ? null : original.TerminalService;
+            using (var dialog = new TerminalPairingDialog(initialAddress, fixedAddress, delegate(string target) {
+                selected = fixedAddress ? owner as DesktopViewer : DesktopViewer.FindTrusted(target, true);
+                if (selected != null && !selected.SupportsAttachedTerminal) selected = null;
+                selectedGrant = selected == null ? null : selected.TerminalService;
+                return selected != null;
+            }))
             {
                 if (dialog.ShowDialog(owner) != DialogResult.OK) return false;
-                var viewer = dialog.Independent ? null : DesktopViewer.FindTrusted(dialog.Address);
+                var viewer = dialog.Independent ? null : selected;
+                if ((original != null && !dialog.Independent && originalGrant != original.TerminalService) ||
+                    (viewer != null && (!viewer.SupportsAttachedTerminal || viewer.TerminalService != selectedGrant)))
+                {
+                    MessageBox.Show(owner, "这条桌面连接的终端授权已结束，请重新连接。", "远程终端");
+                    return false;
+                }
                 if (dialog.ForAgent)
                 {
                     if (viewer != null) viewer.OpenAgentTerminal();
@@ -24,24 +40,27 @@ namespace LanDesktop.Controller
                         new AgentTerminalWindow(dialog.Address, dialog.Code, null));
                     return true;
                 }
-                LaunchInteractive(owner, dialog.Address, dialog.Code, viewer == null ? null : viewer.TerminalService);
+                LaunchInteractive(owner, dialog.Address, dialog.Code, viewer);
                 return true;
             }
         }
 
-        private static async void LaunchInteractive(Form owner, string address, string code, DesktopAttachment attachment)
+        private static async void LaunchInteractive(Form owner, string address, string code, DesktopViewer viewer)
         {
             DesktopAttachment.Lease lease = null;
             try
             {
-                if (attachment != null)
+                if (viewer != null)
                 {
-                    lease = await Task.Run(() => attachment.Acquire());
-                    if (owner.IsDisposed || owner.Disposing) return;
+                    var grant = viewer.TerminalService;
+                    lease = await Task.Run(() => grant.Acquire());
+                    if (owner.IsDisposed || owner.Disposing || !lease.Active) return;
                     code = lease.Key;
                 }
                 string path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "LanTerminal.exe");
-                string args = (code.Length == 0 ? "connect-direct" : "connect-gui") + (address.Length == 0 ? "" : " " + address);
+                string mode = viewer != null && viewer.SharedTerminal ? "connect-attached" :
+                    code.Length == 0 ? "connect-direct" : "connect-gui";
+                string args = mode + (address.Length == 0 ? "" : " " + address);
                 using (Process helper = Process.Start(new ProcessStartInfo(path, args) {
                     UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true }))
                 {
@@ -70,6 +89,7 @@ namespace LanDesktop.Controller
     {
         private readonly string address;
         private readonly DesktopViewer viewer;
+        private readonly DesktopAttachment grant;
         private readonly Label status = new Label { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft,
             UseMnemonic = false, AutoEllipsis = true };
         private readonly TextBox command = new TextBox { Enabled = false, MaxLength = 8192, AccessibleName = "当前设备命令" };
@@ -85,6 +105,7 @@ namespace LanDesktop.Controller
         {
             this.address = address;
             this.viewer = viewer;
+            grant = viewer == null ? null : viewer.TerminalService;
             Text = "Agent 终端 · " + address;
             Font = new Font("Microsoft YaHei UI", 10);
             AutoScaleMode = AutoScaleMode.Dpi;
@@ -198,7 +219,7 @@ namespace LanDesktop.Controller
 
         private string Authorize(string code)
         {
-            var acquired = viewer == null ? null : viewer.TerminalService.Acquire();
+            var acquired = grant == null ? null : grant.Acquire();
             SshAgentSession current;
             lock (gate)
             {
@@ -214,7 +235,8 @@ namespace LanDesktop.Controller
                     if (!Ipv4.TryParse(address, out ip) || !NetworkSnapshot.Read().CanConnect(ip))
                         throw new IOException("被控端已离开直连私有网段。");
                     string helper = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "LanTerminal.exe");
-                    return new ProcessStartInfo(helper, "agent-gui " + Ipv4.Format(ip));
+                    string mode = viewer != null && viewer.SharedTerminal ? "agent-attached " : "agent-gui ";
+                    return new ProcessStartInfo(helper, mode + Ipv4.Format(ip));
                 }, code);
             }
             return current.VerifyAndPublish();

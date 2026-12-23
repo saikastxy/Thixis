@@ -25,6 +25,14 @@ namespace LanDesktop.Controller
         private bool originalPixels;
         private bool localDialogOpen;
         private bool resetKeyHeld;
+        private DesktopAccess access = DesktopAccess.Single;
+        private DesktopPresence presence;
+        private DesktopEdgeStyle edgeStyle;
+        private DesktopEdgeArt edge;
+        private Size edgeSize;
+        private int edgeDpi;
+        private bool edgeDirty;
+        private readonly Timer edgeClock = new Timer { Interval = 33 };
 
         public ViewerSurface(Action<DesktopInput> sendInput, Action<GlassAction> tools = null)
         {
@@ -35,11 +43,92 @@ namespace LanDesktop.Controller
             ImeMode = ImeMode.Disable;
             BackColor = Art.Gray(26);
             AccessibleName = "被控端当前桌面";
+            edgeClock.Tick += delegate {
+                Form owner = FindForm();
+                if (edge == null || !Visible || (owner != null && owner.WindowState == FormWindowState.Minimized)) return;
+                edgeDirty = true;
+                Rectangle view = Rectangle.Intersect(ClientRectangle, FrameBounds);
+                foreach (Rectangle strip in edge.Bounds)
+                {
+                    Rectangle area = strip;
+                    area.Offset(view.Location);
+                    Invalidate(area);
+                }
+            };
             if (tools != null)
             {
                 Tools = new GlassToolbar(this, tools);
                 Tools.Refit();
                 BackColor = Thixis.Canvas;
+            }
+        }
+
+        internal DesktopPresence Presence
+        {
+            get { return presence; }
+            set
+            {
+                if (presence == value) return;
+                presence = value;
+                edgeStyle = value == null || value.Active == 0 ? null : new DesktopEdgeStyle(value);
+                edgeClock.Enabled = edgeStyle != null && edgeStyle.Colors.Length > 1 && Thixis.Motion;
+                edgeDirty = true;
+                if (edgeStyle == null) ClearEdge();
+                if (Tools != null) Tools.Refit();
+                Invalidate();
+            }
+        }
+
+        private void ClearEdge()
+        {
+            if (edge != null) edge.Dispose();
+            edge = null;
+        }
+
+        private void PaintEdge(Graphics g, Rectangle frame, Rectangle damage)
+        {
+            if (edgeStyle == null) return;
+            // In 100% mode the desktop can extend past the scrollbars. Keep the
+            // indicator on the visible edges and all hit testing on FrameBounds.
+            Rectangle view = Rectangle.Intersect(ClientRectangle, frame);
+            if (view.Width < 3 || view.Height < 3) return;
+            if (edge == null || edgeSize != view.Size || edgeDpi != DeviceDpi)
+            {
+                ClearEdge();
+                edgeSize = view.Size;
+                edgeDpi = DeviceDpi;
+                edge = new DesktopEdgeArt(edgeSize, edgeDpi / 96f);
+                edgeDirty = true;
+            }
+            if (edgeDirty)
+            {
+                edge.Render(edgeStyle.Colors, edgeClock.Enabled ? DesktopEdgeStyle.Turns : 0, edgeStyle.Dotted);
+                edgeDirty = false;
+            }
+            for (int i = 0; i < edge.Bounds.Length; i++)
+            {
+                Rectangle area = edge.Bounds[i];
+                area.Offset(view.Location);
+                if (area.IntersectsWith(damage)) g.DrawImageUnscaled(edge.Strips[i], area.Location);
+            }
+        }
+
+        internal DesktopAccess Access
+        {
+            get { return access; }
+            set
+            {
+                if (access == value) return;
+                bool inputChanged = access.ViewOnly != value.ViewOnly;
+                access = value;
+                // Another viewer joining must not cancel an ongoing shared drag.
+                if (inputChanged)
+                {
+                    resetKeyHeld = false;
+                    ClearInputState();
+                }
+                if (Tools != null) Tools.Refit();
+                Invalidate();
             }
         }
 
@@ -135,6 +224,14 @@ namespace LanDesktop.Controller
 
         public void ShowFrame(Bitmap next)
         {
+            Bitmap previous = ExchangeFrame(next);
+            if (previous != null) previous.Dispose();
+        }
+
+        // UI thread only. Once the next image is installed the old bitmap can
+        // safely return to the decoder, including when the window is resized.
+        internal Bitmap ExchangeFrame(Bitmap next)
+        {
             Bitmap previous = desktop;
             bool sizeChanged = (previous == null ? Size.Empty : previous.Size) !=
                 (next == null ? Size.Empty : next.Size);
@@ -149,13 +246,13 @@ namespace LanDesktop.Controller
                 paintRate = null;
             }
             else if (!rateWindow.IsRunning) rateWindow.Start();
-            if (previous != null) previous.Dispose();
             if (sizeChanged)
             {
                 UpdateScrollArea();
                 RefreshLocalCursor();
             }
             Invalidate();
+            return previous;
         }
 
         private void ClearPointer()
@@ -190,8 +287,9 @@ namespace LanDesktop.Controller
             Rectangle current = Rectangle.Intersect(PointerBounds(frame), visible);
             // Invalidate separately so a jump across the screen doesn't dirty
             // everything in between. Invalidate(Rectangle.Empty) means all pixels.
-            if (old.Width > 0 && old.Height > 0) { newFrame = true; Invalidate(old); }
-            if (current != old && current.Width > 0 && current.Height > 0) { newFrame = true; Invalidate(current); }
+            // Cursor-only movement must not inflate the desktop FPS readout.
+            if (old.Width > 0 && old.Height > 0) Invalidate(old);
+            if (current != old && current.Width > 0 && current.Height > 0) Invalidate(current);
         }
 
         public int? ReadPaintRate()
@@ -229,7 +327,7 @@ namespace LanDesktop.Controller
 
         // Windows can restore focus to the surface before reporting the viewer as the
         // active form. When the toolbar has focus, the active form still handles hover.
-        private bool PointerActive { get { return !localDialogOpen && (Capture || Focused || FindForm() == Form.ActiveForm); } }
+        private bool PointerActive { get { return !access.ViewOnly && !localDialogOpen && (Capture || Focused || FindForm() == Form.ActiveForm); } }
 
         internal Rectangle FrameBounds
         {
@@ -424,13 +522,24 @@ namespace LanDesktop.Controller
             finally { graphics.Restore(state); }
         }
 
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            // The frame is opaque. Skip clearing pixels we're about to cover,
+            // but retain the normal background for margins and disconnects.
+            if (desktop == null || !FrameBounds.Contains(e.ClipRectangle)) base.OnPaintBackground(e);
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
             Rectangle visible = FrameBounds;
             if (desktop != null && visible.IntersectsWith(e.ClipRectangle))
             {
-                PaintFrame(e.Graphics, desktop, visible, damage: e.ClipRectangle);
+                // Expanding motion previews with HALFTONE can take longer
+                // than the entire frame interval. Keep filtering for reductions.
+                PaintFrame(e.Graphics, desktop, visible, smooth: visible.Width <= desktop.Width ||
+                    visible.Height <= desktop.Height, damage: e.ClipRectangle);
+                PaintEdge(e.Graphics, visible, e.ClipRectangle);
                 PaintPointer(e.Graphics, visible, e.ClipRectangle);
                 // Hover repaints must not contribute to the received frame rate.
                 if (newFrame) { paintedFrames++; newFrame = false; }
@@ -476,6 +585,7 @@ namespace LanDesktop.Controller
             if (localDialogOpen) return;
             Focus();
             if (Tools != null && pressed == MouseButtons.None && Tools.Down(e)) return;
+            if (access.ViewOnly) return;
             int value = ButtonCode(e.Button);
             if (value != 0 && Pointer(e.Location, false, InputKind.ButtonDown, value))
             {
@@ -556,7 +666,7 @@ namespace LanDesktop.Controller
         public void ReleaseInput()
         {
             ClearInputState();
-            if (desktop != null) send(new DesktopInput(InputKind.ReleaseAll));
+            if (!access.ViewOnly && desktop != null) send(new DesktopInput(InputKind.ReleaseAll));
         }
 
         public void SetLocalDialogOpen(bool open)
@@ -605,7 +715,7 @@ namespace LanDesktop.Controller
         public override bool PreProcessMessage(ref Message m)
         {
             // Let WndProc receive Tab, arrows, and system keys as well as ordinary typing.
-            if (!localDialogOpen && KeyboardMessage(m.Msg) && (desktop != null || m.WParam == (IntPtr)Keys.F12)) return false;
+            if (!access.ViewOnly && !localDialogOpen && KeyboardMessage(m.Msg) && (desktop != null || m.WParam == (IntPtr)Keys.F12)) return false;
             return base.PreProcessMessage(ref m);
         }
 
@@ -618,7 +728,7 @@ namespace LanDesktop.Controller
                 m.Result = (IntPtr)1;
                 return;
             }
-            if (!localDialogOpen && Focused && KeyboardMessage(m.Msg))
+            if (!access.ViewOnly && !localDialogOpen && Focused && KeyboardMessage(m.Msg))
             {
                 int key = m.WParam.ToInt32();
                 bool down = m.Msg == 0x0100 || m.Msg == 0x0104;
@@ -644,7 +754,12 @@ namespace LanDesktop.Controller
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing) ClearPointer();
+            if (disposing)
+            {
+                edgeClock.Dispose();
+                ClearEdge();
+                ClearPointer();
+            }
             if (disposing && Tools != null) Tools.Dispose();
             if (disposing && desktop != null)
             {

@@ -54,7 +54,7 @@ func terminalTarget(address string, secret []byte, promptAddress bool) (net.IP, 
 	return ip, nil, nil
 }
 
-func runClient(address string, gui bool) error {
+func runClient(address string, gui, attached bool) error {
 	var secret []byte
 	var err error
 	if gui {
@@ -88,12 +88,12 @@ func runClient(address string, gui bool) error {
 	if config != nil {
 		fmt.Println("正在使用旧版邀请，请在被控端确认终端请求。")
 	}
-	return withTerminal(ip, config, secret, func(tcp net.Conn, client *ssh.Client) error {
+	return withTerminal(ip, config, secret, attached, func(tcp net.Conn, client *ssh.Client) error {
 		return interactiveShell(tcp, client, fd)
 	})
 }
 
-func withTerminal(ip net.IP, config *ssh.ClientConfig, secret []byte, use func(net.Conn, *ssh.Client) error) error {
+func withTerminal(ip net.IP, config *ssh.ClientConfig, secret []byte, attached bool, use func(net.Conn, *ssh.Client) error) error {
 	nic, err := peerAdapter(nil, ip)
 	if err != nil {
 		return err
@@ -112,7 +112,12 @@ func withTerminal(ip net.IP, config *ssh.ClientConfig, secret []byte, use func(n
 		timeout = 75 * time.Second
 	}
 	tcp.SetDeadline(time.Now().Add(timeout))
-	if config == nil {
+	if attached {
+		config, err = attachedClientConfig(tcp, secret)
+		if err != nil {
+			return errors.New("无法连接桌面关联终端。请检查授权是否有效、终端是否已满，并确认两端程序都已更新。")
+		}
+	} else if config == nil {
 		config, err = pairedClientConfig(tcp, secret)
 		if err != nil {
 			return fmt.Errorf("无法完成终端配对，请确认两端版本和授权方式一致：%w", err)
@@ -222,16 +227,19 @@ func run(args []string) error {
 		switch args[0] {
 		case "clipboard-connect-attached":
 			return runAttachedClipboard(false, address, "")
-		case "agent-gui":
-			return runAgentClient(address)
+		case "host-shared":
+			return runSharedHost(address)
+		case "agent-gui", "agent-attached":
+			return runAgentClient(address, args[0] == "agent-attached")
 		case "host", "host-direct":
 			return runDirectHost(address, args[0] == "host-direct")
 		case "connect", "connect-direct":
 			return runDirectClient(address, args[0] == "connect-direct")
 		case "host-code", "host-gui":
 			return runHost(address, args[0] == "host-gui", nil)
-		case "connect-code", "connect-window", "connect-gui":
-			return runClient(address, args[0] == "connect-gui")
+		case "connect-code", "connect-window", "connect-gui", "connect-attached":
+			attached := args[0] == "connect-attached"
+			return runClient(address, args[0] == "connect-gui" || attached, attached)
 		case "clipboard-host", "clipboard-host-gui":
 			return runClipboard(true, address, args[0] == "clipboard-host-gui")
 		case "clipboard-connect", "clipboard-connect-gui":
@@ -241,17 +249,39 @@ func run(args []string) error {
 	return errors.New("请运行 LanTerminal 并选择终端或剪贴板功能。")
 }
 
+// A host-initiated hangup ends the interactive window quietly. An unexpected
+// EOF still needs a diagnostic, and must never count as a successful command.
+func terminalFailure(err error, agent bool) (int, string, bool) {
+	var exit *ssh.ExitError
+	if errors.As(err, &exit) {
+		if agent {
+			return exit.ExitStatus(), "", false
+		}
+		if exit.Signal() == string(ssh.SIGHUP) && exit.Msg() == terminalHangup {
+			return exit.ExitStatus(), terminalHangup, false
+		}
+		return exit.ExitStatus(), fmt.Sprintf("远程终端已退出，退出码 %d。", exit.ExitStatus()), true
+	}
+	var missing *ssh.ExitMissingError
+	if errors.As(err, &missing) {
+		return 1, "远程终端连接意外中断，未收到退出状态。请检查网络和被控端的终端授权后重新连接。", true
+	}
+	return 1, err.Error(), true
+}
+
 func main() {
-	err := run(os.Args[1:])
-	if err != nil {
-		var exit *ssh.ExitError
-		if len(os.Args) >= 2 && os.Args[1] == "agent-gui" && errors.As(err, &exit) {
-			os.Exit(exit.ExitStatus())
+	if err := run(os.Args[1:]); err != nil {
+		var mode string
+		if len(os.Args) >= 2 {
+			mode = os.Args[1]
 		}
-		fmt.Fprintln(os.Stderr, err)
-		if len(os.Args) >= 2 && (os.Args[1] == "connect-window" || os.Args[1] == "connect-gui" || os.Args[1] == "connect-direct") {
-			showClientError(err.Error())
+		status, message, notify := terminalFailure(err, mode == "agent-gui" || mode == "agent-attached")
+		if message != "" {
+			fmt.Fprintln(os.Stderr, message)
 		}
-		os.Exit(1)
+		if notify && (mode == "connect-window" || mode == "connect-gui" || mode == "connect-direct" || mode == "connect-attached") {
+			showClientError(message)
+		}
+		os.Exit(status)
 	}
 }

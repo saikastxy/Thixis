@@ -53,30 +53,17 @@ namespace LanDesktop.Direct
     internal sealed class DesktopJpegEncoder : IDisposable
     {
         private static readonly int[] Qualities = { 92, 80, 65, 48, 30, 12, 1 };
-        private const int Bgr = 1, FullChroma = 0;
-        private const DllImportSearchPath CodecPath = DllImportSearchPath.AssemblyDirectory | DllImportSearchPath.System32;
-        private IntPtr compressor, output;
-        private uint capacity;
+        private readonly DesktopJpegBands compressor;
         private int qualityIndex;
         private readonly ImageCodecInfo fallback;
 
-        [DllImport("turbojpeg.dll", CallingConvention = CallingConvention.Cdecl), DefaultDllImportSearchPaths(CodecPath)]
-        private static extern IntPtr tjInitCompress();
-        [DllImport("turbojpeg.dll", CallingConvention = CallingConvention.Cdecl), DefaultDllImportSearchPaths(CodecPath)]
-        private static extern int tjCompress2(IntPtr handle, IntPtr source, int width, int pitch, int height,
-            int pixelFormat, ref IntPtr destination, ref uint size, int sampling, int quality, int flags);
-        [DllImport("turbojpeg.dll", CallingConvention = CallingConvention.Cdecl), DefaultDllImportSearchPaths(CodecPath)]
-        private static extern void tjFree(IntPtr buffer);
-        [DllImport("turbojpeg.dll", CallingConvention = CallingConvention.Cdecl), DefaultDllImportSearchPaths(CodecPath)]
-        private static extern int tjDestroy(IntPtr handle);
-
         public DesktopJpegEncoder()
         {
-            try { compressor = tjInitCompress(); }
+            try { compressor = new DesktopJpegBands(); }
             catch (DllNotFoundException) { }
             catch (BadImageFormatException) { }
             catch (EntryPointNotFoundException) { }
-            if (compressor == IntPtr.Zero)
+            if (compressor == null || !compressor.Available)
             {
                 fallback = Array.Find(ImageCodecInfo.GetImageEncoders(), codec => codec.FormatID == ImageFormat.Jpeg.Guid);
                 if (fallback == null) throw new IOException("无法加载桌面 JPEG 编码器。");
@@ -88,21 +75,9 @@ namespace LanDesktop.Direct
             int start = Math.Max(qualityIndex, motionLevel);
             for (int level = start; level < Qualities.Length; level++)
             {
-                uint size;
-                if (compressor != IntPtr.Zero)
-                {
-                    size = capacity;
-                    if (tjCompress2(compressor, pixels, frame.Width, stride, frame.Height,
-                        Bgr, ref output, ref size, FullChroma, Qualities[level], 0) != 0)
-                        throw new IOException("无法编码桌面 JPEG 画面。");
-                    capacity = Math.Max(capacity, size);
-                    if (size <= DesktopProtocol.MaxFrameBytes)
-                    {
-                        jpeg.SetLength(size);
-                        Marshal.Copy(output, jpeg.GetBuffer(), 0, (int)size);
-                        jpeg.Position = size;
-                    }
-                }
+                int size;
+                if (fallback == null)
+                    size = compressor.Encode(jpeg, pixels, frame.Width, stride, frame.Height, Qualities[level]);
                 else
                 {
                     jpeg.SetLength(0);
@@ -111,7 +86,7 @@ namespace LanDesktop.Direct
                         options.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)Qualities[level]);
                         frame.Save(jpeg, fallback, options);
                     }
-                    size = checked((uint)jpeg.Length);
+                    size = checked((int)jpeg.Length);
                 }
                 if (size <= DesktopProtocol.MaxFrameBytes)
                 {
@@ -128,20 +103,19 @@ namespace LanDesktop.Direct
 
         public void Dispose()
         {
-            if (output != IntPtr.Zero) { tjFree(output); output = IntPtr.Zero; }
-            if (compressor != IntPtr.Zero) { tjDestroy(compressor); compressor = IntPtr.Zero; }
+            if (compressor != null) compressor.Dispose();
         }
     }
 
     internal sealed class DesktopCapture : IDisposable
     {
         private DesktopJpegEncoder encoder;
-        private Bitmap frame;
-        private IntPtr memoryDc, dib, originalBitmap, pixels;
+        private CaptureBuffer frame, spare;
+        private IntPtr memoryDc, originalBitmap;
         private int stride;
-        private IntPtr previousPixels;
-        private int previousLength;
-        private Size previousSize;
+        private IntPtr previousPixels, externalCopy;
+        private int previousLength, copyLength;
+        private Size previousSize, lastTarget, lastViewport;
         private long lastEncodedAt, lastMotionAt;
         private bool needsDetail, separatePointer;
         private static readonly long DetailDelay = Stopwatch.Frequency / 5;
@@ -401,23 +375,56 @@ namespace LanDesktop.Direct
             }
         }
 
-        private void PrepareFrame(IntPtr source, int width, int height)
+        private sealed class CaptureBuffer : IDisposable
         {
-            if (frame != null && frame.Width == width && frame.Height == height) return;
+            public readonly IntPtr Dib, Pixels;
+            public readonly Bitmap Image;
+
+            public CaptureBuffer(IntPtr source, int width, int height, int stride)
+            {
+                // A negative height gives GDI and GDI+ the same top-down pixel order.
+                var info = new BitmapInfoHeader { Size = (uint)Marshal.SizeOf(typeof(BitmapInfoHeader)),
+                    Width = width, Height = -height, Planes = 1, BitCount = 24 };
+                Dib = CreateDIBSection(source, ref info, 0, out Pixels, IntPtr.Zero, 0);
+                if (Dib == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+                try { Image = new Bitmap(width, height, stride, PixelFormat.Format24bppRgb, Pixels); }
+                catch { DeleteObject(Dib); throw; }
+            }
+
+            public void Dispose()
+            {
+                Image.Dispose();
+                DeleteObject(Dib);
+            }
+        }
+
+        internal IntPtr PrepareFrame(IntPtr source, int width, int height)
+        {
+            if (frame != null && frame.Image.Width == width && frame.Image.Height == height)
+            {
+                // Preserve the last published DIB as the comparison baseline.
+                // Skipped captures keep writing into the same alternate DIB.
+                if (previousPixels == frame.Pixels)
+                {
+                    if (SelectObject(memoryDc, spare.Dib) == IntPtr.Zero)
+                        throw new IOException("无法切换桌面画面缓冲区。");
+                    CaptureBuffer old = frame;
+                    frame = spare;
+                    spare = old;
+                }
+                return frame.Pixels;
+            }
             ReleaseFrame();
             try
             {
                 memoryDc = CreateCompatibleDC(source);
                 if (memoryDc == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
-                // A negative height gives GDI and GDI+ the same top-down pixel order.
-                var info = new BitmapInfoHeader { Size = (uint)Marshal.SizeOf(typeof(BitmapInfoHeader)),
-                    Width = width, Height = -height, Planes = 1, BitCount = 24 };
-                dib = CreateDIBSection(source, ref info, 0, out pixels, IntPtr.Zero, 0);
-                if (dib == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
-                originalBitmap = SelectObject(memoryDc, dib);
-                if (originalBitmap == IntPtr.Zero) throw new IOException("无法选择桌面画面缓冲区。");
                 stride = (width * 3 + 3) & ~3;
-                frame = new Bitmap(width, height, stride, PixelFormat.Format24bppRgb, pixels);
+                frame = new CaptureBuffer(source, width, height, stride);
+                spare = new CaptureBuffer(source, width, height, stride);
+                originalBitmap = SelectObject(memoryDc, frame.Dib);
+                if (originalBitmap == IntPtr.Zero) throw new IOException("无法选择桌面画面缓冲区。");
+                return frame.Pixels;
             }
             catch { ReleaseFrame(); throw; }
         }
@@ -444,50 +451,98 @@ namespace LanDesktop.Direct
             return needsDetail && now - lastMotionAt < DetailDelay;
         }
 
+        internal void RequestFrame() { previousSize = Size.Empty; needsDetail = false; }
+
+        // "100%" is an explicit pixel-for-pixel request. Only a fitted view
+        // may temporarily trade pixels for lower latency during broad motion.
+        internal static Size MotionSize(Size full, Size viewport, int pressure)
+        {
+            if (viewport.IsEmpty || viewport == new Size(DesktopProtocol.MaxDimension, DesktopProtocol.MaxDimension))
+                return full;
+            int pixels = pressure == 0 ? 1920 * 1080 : pressure == 1 ? 1600 * 900 :
+                pressure == 2 ? 1280 * 720 : 960 * 540;
+            if (full.Width * full.Height <= pixels) return full;
+            double scale = Math.Sqrt((double)pixels / (full.Width * full.Height));
+            return new Size(Math.Max(1, (int)Math.Round(full.Width * scale)),
+                Math.Max(1, (int)Math.Round(full.Height * scale)));
+        }
+
+        private Size PrepareSample(IntPtr source, Size screen, Size viewport, int pressure, long now)
+        {
+            Size full = CaptureSize(screen, viewport);
+            if (full != lastTarget || viewport != lastViewport)
+            {
+                RequestFrame();
+                lastTarget = full;
+                lastViewport = viewport;
+            }
+            bool preview = FastScale(now);
+            Size target = preview ? MotionSize(full, viewport, pressure) : full;
+            PrepareFrame(source, target.Width, target.Height);
+            // Reallocating the pair of DIBs resets the comparison baseline.
+            // Keep the motion deadline across that resize, or every second
+            // sample would jump back to the expensive full-size image.
+            if (preview) needsDetail = true;
+            return target;
+        }
+
         public bool Capture(MemoryStream jpeg, Size maxSize, out int width, out int height, IntPtr transferWindow,
-            bool slowLink, bool pointerLayer)
+            int pressure, bool pointerLayer)
         {
             HostDesktop.RequireAvailable();
             if (pointerLayer != separatePointer)
             {
                 // The first clean desktop replaces any pointer baked into a legacy frame.
                 // Never compare across modes, even if the old pointer was hidden.
-                previousSize = Size.Empty;
-                needsDetail = false;
+                RequestFrame();
                 separatePointer = pointerLayer;
             }
             Rectangle screen = Screen.PrimaryScreen.Bounds;
-            Size target = CaptureSize(screen.Size, maxSize);
-            width = target.Width;
-            height = target.Height;
-            // Use one timestamp for scaling and encoding. Crossing the detail deadline
-            // during a blit must not mark a fast sample as the final filtered frame.
-            long now = Stopwatch.GetTimestamp();
             IntPtr source = GetDC(IntPtr.Zero);
             if (source == IntPtr.Zero) throw new IOException("无法读取主显示器。");
+            long now = Stopwatch.GetTimestamp();
             try
             {
-                PrepareFrame(source, width, height);
-                const uint copy = 0x40cc0020; // SRCCOPY | CAPTUREBLT
-                bool copied;
-                if (width == screen.Width && height == screen.Height)
-                    copied = BitBlt(memoryDc, 0, 0, width, height, source, screen.X, screen.Y, copy);
-                else
-                {
-                    // HALFTONE visits every source pixel. During continuous motion use
-                    // COLORONCOLOR, then restore filtered text once the image settles.
-                    bool fast = FastScale(now);
-                    SetStretchBltMode(memoryDc, fast ? 3 : 4);
-                    if (!fast) SetBrushOrgEx(memoryDc, 0, 0, IntPtr.Zero);
-                    copied = StretchBlt(memoryDc, 0, 0, width, height, source, screen.X, screen.Y,
-                        screen.Width, screen.Height, copy);
-                }
-                if (!copied) throw new Win32Exception(Marshal.GetLastWin32Error());
+                Size size = Sample(source, screen, maxSize, pressure, now);
+                width = size.Width;
+                height = size.Height;
                 if (!pointerLayer) PaintCursor(memoryDc, screen, (double)width / screen.Width, transferWindow);
-                if (!GdiFlush()) throw new IOException("无法完成本帧的桌面采集。");
             }
             finally { ReleaseDC(IntPtr.Zero, source); }
-            return EncodeChangedFrame(jpeg, pixels, stride, frame, now, slowLink);
+            return EncodePreparedFrame(jpeg, now, pressure);
+        }
+
+        // Use one timestamp for scaling and encoding. Crossing the detail deadline
+        // during a blit must not mark a fast sample as the final filtered frame.
+        internal Size Sample(IntPtr source, Rectangle screen, Size viewport, int pressure, long now)
+        {
+            Size target = PrepareSample(source, screen.Size, viewport, pressure, now);
+            const uint copy = 0x40cc0020; // SRCCOPY | CAPTUREBLT
+            bool copied;
+            if (target == screen.Size)
+                copied = BitBlt(memoryDc, 0, 0, target.Width, target.Height, source, screen.X, screen.Y, copy);
+            else
+            {
+                // Restore filtered text after motion stops.
+                bool fast = FastScale(now);
+                SetStretchBltMode(memoryDc, fast ? 3 : 4);
+                if (!fast) SetBrushOrgEx(memoryDc, 0, 0, IntPtr.Zero);
+                copied = StretchBlt(memoryDc, 0, 0, target.Width, target.Height, source, screen.X, screen.Y,
+                    screen.Width, screen.Height, copy);
+            }
+            if (!copied) throw new Win32Exception(Marshal.GetLastWin32Error());
+            return target;
+        }
+
+        internal bool EncodePreparedFrame(MemoryStream jpeg, long now, int pressure)
+        {
+            if (!GdiFlush()) throw new IOException("无法完成本帧的桌面采集。");
+            return EncodeChangedFrame(jpeg, frame.Pixels, stride, frame.Image, now, pressure);
+        }
+
+        internal bool EncodePreparedFrame(MemoryStream jpeg, long now, bool slowLink)
+        {
+            return EncodePreparedFrame(jpeg, now, slowLink ? 1 : 0);
         }
 
         // A hover highlight or a blinking caret is a real change, but it shouldn't
@@ -515,6 +570,12 @@ namespace LanDesktop.Direct
         internal bool EncodeChangedFrame(MemoryStream jpeg, IntPtr source, int rowBytes, Bitmap image, long now,
             bool slowLink = false)
         {
+            return EncodeChangedFrame(jpeg, source, rowBytes, image, now, slowLink ? 1 : 0);
+        }
+
+        internal bool EncodeChangedFrame(MemoryStream jpeg, IntPtr source, int rowBytes, Bitmap image, long now,
+            int pressure)
+        {
             int bytes = checked(rowBytes * image.Height);
             UIntPtr length = new UIntPtr(checked((uint)bytes));
             // Keep full chroma while moving. Refine the last frame once after motion
@@ -529,18 +590,25 @@ namespace LanDesktop.Direct
             bool moving = sameSize && !unchanged && elapsed < DetailDelay && (!needsDetail || fast) &&
                 BroadChange(source, rowBytes, image.Size);
             if (moving) lastMotionAt = now;
-            moving |= fast && sameSize;
+            moving |= fast;
             if (encoder == null) encoder = new DesktopJpegEncoder();
-            encoder.Encode(jpeg, source, rowBytes, image, moving ? (slowLink ? 2 : 1) : 0);
+            encoder.Encode(jpeg, source, rowBytes, image, moving ? 1 + Math.Min(3, pressure) : 0);
             needsDetail = moving;
-            if (previousLength != bytes)
+            if (frame != null && source == frame.Pixels) previousPixels = source;
+            else
             {
-                IntPtr next = Marshal.AllocHGlobal(bytes);
-                if (previousPixels != IntPtr.Zero) Marshal.FreeHGlobal(previousPixels);
-                previousPixels = next;
-                previousLength = bytes;
+                // External bitmaps can be modified immediately by their owner.
+                if (copyLength != bytes)
+                {
+                    IntPtr next = Marshal.AllocHGlobal(bytes);
+                    if (externalCopy != IntPtr.Zero) Marshal.FreeHGlobal(externalCopy);
+                    externalCopy = next;
+                    copyLength = bytes;
+                }
+                if (!unchanged || previousPixels != externalCopy) memcpy(externalCopy, source, length);
+                previousPixels = externalCopy;
             }
-            if (!unchanged) memcpy(previousPixels, source, length);
+            previousLength = bytes;
             previousSize = image.Size;
             lastEncodedAt = now;
             return true;
@@ -548,14 +616,14 @@ namespace LanDesktop.Direct
 
         private void ReleaseFrame()
         {
-            if (frame != null) { frame.Dispose(); frame = null; }
             if (originalBitmap != IntPtr.Zero) { SelectObject(memoryDc, originalBitmap); originalBitmap = IntPtr.Zero; }
             if (memoryDc != IntPtr.Zero) { DeleteDC(memoryDc); memoryDc = IntPtr.Zero; }
-            if (dib != IntPtr.Zero) { DeleteObject(dib); dib = IntPtr.Zero; }
-            if (previousPixels != IntPtr.Zero) { Marshal.FreeHGlobal(previousPixels); previousPixels = IntPtr.Zero; }
-            previousLength = 0;
+            if (frame != null) { frame.Dispose(); frame = null; }
+            if (spare != null) { spare.Dispose(); spare = null; }
+            if (externalCopy != IntPtr.Zero) { Marshal.FreeHGlobal(externalCopy); externalCopy = IntPtr.Zero; }
+            previousPixels = IntPtr.Zero;
+            previousLength = copyLength = 0;
             needsDetail = false;
-            pixels = IntPtr.Zero;
         }
 
         public void Dispose()

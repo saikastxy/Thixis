@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Net.Security;
+using System.Runtime.InteropServices;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -28,6 +29,24 @@ namespace LanDesktop.Direct
         }
     }
 
+    // Each bit identifies one approved desktop connection for its lifetime.
+    // Only the Host UI has addresses. The wire carries four masks, never IPs.
+    internal sealed class DesktopPresence
+    {
+        public readonly int Connected, Manual, Agents, Self;
+        public int Active { get { return Manual | Agents; } }
+        public readonly string[] Addresses;
+
+        public DesktopPresence(int connected, int manual, int agents, int self, string[] addresses = null)
+        {
+            Connected = connected;
+            Manual = manual;
+            Agents = agents;
+            Self = self;
+            Addresses = addresses;
+        }
+    }
+
     internal sealed class GpuSample
     {
         public string Name;
@@ -46,16 +65,35 @@ namespace LanDesktop.Direct
         public long ReceiveBytesPerSecond = -1, SendBytesPerSecond = -1, UptimeSeconds = -1;
     }
 
+    // Optional index into one standard JPEG. Only whole MCU rows in a single
+    // 4:4:4 scan can be decoded independently into disjoint destination rows.
+    internal sealed class JpegRestarts
+    {
+        public const int MaxBands = 8;
+        public readonly int HeightOffset, HeaderBytes, Rows;
+        public readonly int[] Ends;
+
+        public JpegRestarts(int heightOffset, int headerBytes, int rows, int count)
+        {
+            HeightOffset = heightOffset;
+            HeaderBytes = headerBytes;
+            Rows = rows;
+            Ends = new int[count];
+        }
+    }
+
     internal sealed class DesktopFrame
     {
         public readonly int Width, Height;
         public readonly byte[] Jpeg;
+        public readonly JpegRestarts Restarts;
 
-        public DesktopFrame(int width, int height, byte[] jpeg)
+        public DesktopFrame(int width, int height, byte[] jpeg, JpegRestarts restarts = null)
         {
             Width = width;
             Height = height;
             Jpeg = jpeg;
+            Restarts = restarts;
         }
     }
 
@@ -104,12 +142,22 @@ namespace LanDesktop.Direct
         public const int MaxPixels = 16 * 1024 * 1024;
         public const int MaxFrameBytes = 8 * 1024 * 1024;
         public const int MaxPointerSize = 256;
+        public const int MaxViewers = 4;
+        public const byte EnableControlStatus = (byte)'V', ControlStatus = (byte)'R';
         public const byte EnablePointer = (byte)'C', PointerUpdate = (byte)'P';
+        public const byte EnableFrameDelta = 0xA4, FrameDelta = 0xA5;
+        public const byte EnablePresence = 0xA6, PresenceUpdate = 0xA7, AgentActivity = 0xA8, AgentInput = 0xA9;
+        // ReconnectV1 viewers opt in once. Ordinary desktop packets also prove liveness.
+        internal const byte EnableHeartbeat = 0xAA, Heartbeat = 0xAB;
+        internal const int HeartbeatMs = 3000, HeartbeatTimeoutMs = 9000;
+        internal const int ReconnectWindowMs = 120000;
         public const byte PerformanceUpdate = (byte)'M';
         public const byte EnableFileTransfer = (byte)'T';
         public const byte EnableTerminalShortcut = (byte)'U';
         public const byte OpenViewerTerminal = (byte)'O';
         public const byte StartAgentTerminal = (byte)'A', StopAgentTerminal = (byte)'Z', TerminalReady = (byte)'B';
+        // Only a viewer opting in to a per-desktop terminal may receive TerminalEnded.
+        public const byte StartSharedTerminal = 0xA1, TerminalEnded = 0xA2;
         public const byte StartClipboard = (byte)'J', StopClipboard = (byte)'K', ClipboardReady = (byte)'L';
         public const int TerminalKeyBytes = 32;
 
@@ -134,15 +182,30 @@ namespace LanDesktop.Direct
         // Its DER UTF8String is covered by the certificate-bound authentication.
         private const string SessionV2 = "1.3.6.1.4.1.32473.45831.2";
         private const string PointerV1 = "1.3.6.1.4.1.32473.45831.3";
+        private const string FrameDeltaV1 = "1.3.6.1.4.1.32473.45831.9";
         private const string PerformanceV1 = "1.3.6.1.4.1.32473.45831.4";
         private const string ClipboardV1 = "1.3.6.1.4.1.32473.45831.5";
+        private const string ControlStatusV1 = "1.3.6.1.4.1.32473.45831.6";
+        private const string SharedInputV1 = "1.3.6.1.4.1.32473.45831.7";
+        private const string SharedTerminalV1 = "1.3.6.1.4.1.32473.45831.8";
+        private const string PresenceV1 = "1.3.6.1.4.1.32473.45831.10";
+        private const string ReconnectV1 = "1.3.6.1.4.1.32473.45831.11";
         private const int PinDigits = 32;
         private const int SecretBytes = 8;
         private static readonly byte[] Hello = { (byte)'L', (byte)'D', (byte)'S', 1 };
 
         public static X509Certificate2 CreateCertificate()
         {
-            using (RSA rsa = new RSACng(2048))
+            return CreateCertificate(null);
+        }
+
+        internal static X509Certificate2 CreateCertificate(CngKey deviceKey, bool reconnect = true)
+        {
+            if (deviceKey != null && (deviceKey.IsEphemeral || deviceKey.IsMachineKey ||
+                deviceKey.Algorithm != CngAlgorithm.Rsa || deviceKey.KeySize < 2048 ||
+                deviceKey.ExportPolicy != CngExportPolicies.None))
+                throw new InvalidOperationException("控制码设备密钥不符合安全要求，已停止本次共享。");
+            using (RSA rsa = deviceKey == null ? new RSACng(2048) : new RSACng(deviceKey))
             {
                 CertificateRequest request = new CertificateRequest("CN=LanDesktop",
                     rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
@@ -158,7 +221,14 @@ namespace LanDesktop.Direct
                 request.CertificateExtensions.Add(capabilities.Build());
                 request.CertificateExtensions.Add(new X509Extension(PointerV1, new byte[] { 5, 0 }, false)); // DER NULL
                 request.CertificateExtensions.Add(new X509Extension(PerformanceV1, new byte[] { 5, 0 }, false));
+                request.CertificateExtensions.Add(new X509Extension(FrameDeltaV1, new byte[] { 5, 0 }, false));
                 request.CertificateExtensions.Add(new X509Extension(ClipboardV1, new byte[] { 5, 0 }, false));
+                request.CertificateExtensions.Add(new X509Extension(ControlStatusV1, new byte[] { 5, 0 }, false));
+                request.CertificateExtensions.Add(new X509Extension(SharedInputV1, new byte[] { 5, 0 }, false));
+                request.CertificateExtensions.Add(new X509Extension(SharedTerminalV1, new byte[] { 5, 0 }, false));
+                request.CertificateExtensions.Add(new X509Extension(PresenceV1, new byte[] { 5, 0 }, false));
+                if (deviceKey != null && reconnect)
+                    request.CertificateExtensions.Add(new X509Extension(ReconnectV1, new byte[] { 5, 0 }, false));
                 byte[] name = Encoding.UTF8.GetBytes(Environment.MachineName);
                 if (name.Length > 0 && name.Length < 128)
                 {
@@ -169,6 +239,9 @@ namespace LanDesktop.Direct
                     request.CertificateExtensions.Add(new X509Extension(SessionV2, der, false));
                 }
                 DateTimeOffset now = DateTimeOffset.UtcNow;
+                // Each share gets a fresh serial number. The persistent CNG key is
+                // already named, so Schannel can use it directly without exporting it.
+                if (deviceKey != null) return request.CreateSelfSigned(now.AddMinutes(-5), now.AddDays(1));
                 using (X509Certificate2 generated = request.CreateSelfSigned(now.AddMinutes(-5), now.AddDays(1)))
                 {
                     // Desktop .NET Framework Schannel needs a named private key. The import
@@ -209,9 +282,57 @@ namespace LanDesktop.Direct
             return HasCapability(certificate, PerformanceV1);
         }
 
+        public static bool SupportsFrameDelta(X509Certificate certificate)
+        {
+            return HasCapability(certificate, FrameDeltaV1);
+        }
+
         public static bool SupportsClipboard(X509Certificate certificate)
         {
             return HasCapability(certificate, ClipboardV1);
+        }
+
+        public static bool SupportsControlStatus(X509Certificate certificate)
+        {
+            return HasCapability(certificate, ControlStatusV1);
+        }
+
+        // No new packets. With this capability the existing status bit identifies
+        // the highest-priority controller; the Host arbitrates all viewers' input.
+        public static bool SupportsSharedInput(X509Certificate certificate)
+        {
+            return HasCapability(certificate, SharedInputV1);
+        }
+
+        public static bool SupportsSharedTerminal(X509Certificate certificate)
+        {
+            return HasCapability(certificate, SharedTerminalV1);
+        }
+
+        public static bool SupportsPresence(X509Certificate certificate)
+        {
+            return HasCapability(certificate, PresenceV1);
+        }
+
+        internal static bool SupportsReconnect(X509Certificate certificate)
+        {
+            return HasCapability(certificate, ReconnectV1) && certificate.GetKeyAlgorithm() == "1.2.840.113549.1.1.1";
+        }
+
+        // SHA-256 of the DER RSAPublicKey. Only use this device ID after
+        // authenticating the TLS certificate with the control code.
+        internal static string DeviceId(X509Certificate certificate)
+        {
+            if (!SupportsReconnect(certificate)) return null;
+            using (SHA256 sha = SHA256.Create())
+                return BitConverter.ToString(sha.ComputeHash(certificate.GetPublicKey())).Replace("-", "");
+        }
+
+        // Discovery is scoped to one share. Its hint alone never authenticates a peer.
+        internal static byte[] ReconnectHint(X509Certificate certificate)
+        {
+            if (!SupportsReconnect(certificate)) return null;
+            using (SHA256 sha = SHA256.Create()) return sha.ComputeHash(certificate.GetRawCertData());
         }
 
         private static bool HasCapability(X509Certificate certificate, string oid)
@@ -371,17 +492,63 @@ namespace LanDesktop.Direct
             throw new InvalidDataException("无法识别被控端的连接答复。");
         }
 
+        // Sent only to viewers that explicitly opted in after authentication.
+        public static void WriteControlStatus(Stream stream, bool canControl, int count)
+        {
+            if (count < 1 || count > MaxViewers) throw new InvalidDataException("桌面连接数无效。");
+            byte[] status = { ControlStatus, canControl ? (byte)1 : (byte)0, (byte)count };
+            stream.Write(status, 0, status.Length);
+            stream.Flush();
+        }
+
+        public static void ReadControlStatus(Stream stream, out bool canControl, out int count)
+        {
+            int role = ReadTag(stream);
+            count = ReadTag(stream);
+            if (role > 1 || count < 1 || count > MaxViewers) throw new InvalidDataException("桌面控制状态无效。");
+            canControl = role == 1;
+        }
+
+        private static void ValidatePresence(DesktopPresence state)
+        {
+            if (state.Connected <= 0 || state.Connected >= (1 << MaxViewers) ||
+                (state.Active & ~state.Connected) != 0 ||
+                state.Self <= 0 || (state.Self & (state.Self - 1)) != 0 || (state.Self & state.Connected) == 0)
+                throw new InvalidDataException("桌面连接活动状态无效。");
+        }
+
+        public static void WritePresence(Stream stream, DesktopPresence state)
+        {
+            ValidatePresence(state);
+            byte[] bytes = { PresenceUpdate, (byte)state.Connected, (byte)state.Manual, (byte)state.Agents, (byte)state.Self };
+            stream.Write(bytes, 0, bytes.Length);
+            stream.Flush();
+        }
+
+        public static DesktopPresence ReadPresence(Stream stream)
+        {
+            byte[] bytes = ReadBytes(stream, 4);
+            var state = new DesktopPresence(bytes[0], bytes[1], bytes[2], bytes[3]);
+            ValidatePresence(state);
+            return state;
+        }
+
         private static byte[] ReadBytes(Stream stream, int count)
         {
             byte[] bytes = new byte[count];
-            int offset = 0;
-            while (offset < count)
+            ReadExactly(stream, bytes, 0, count);
+            return bytes;
+        }
+
+        private static void ReadExactly(Stream stream, byte[] bytes, int offset, int count)
+        {
+            while (count > 0)
             {
-                int read = stream.Read(bytes, offset, count - offset);
+                int read = stream.Read(bytes, offset, count);
                 if (read == 0) throw new EndOfStreamException();
                 offset += read;
+                count -= read;
             }
-            return bytes;
         }
 
         private static int UInt16(byte[] data, int offset)
@@ -404,10 +571,12 @@ namespace LanDesktop.Direct
 
         // Both encoders produce one baseline JPEG scan. Validate the SOF
         // dimensions before giving the image to a decoder that may allocate a full bitmap.
-        private static bool MatchesJpeg(byte[] jpeg, int width, int height, int count)
+        private static bool MatchesJpeg(byte[] jpeg, int width, int height, int count,
+            out JpegRestarts restarts, bool index = false)
         {
+            restarts = null;
             if (jpeg[0] != 255 || jpeg[1] != 216) return false;
-            int offset = 2;
+            int offset = 2, heightOffset = 0, interval = 0;
             bool haveSize = false;
             while (offset + 4 <= count)
             {
@@ -423,22 +592,45 @@ namespace LanDesktop.Direct
                     int components = jpeg[offset + 7];
                     if ((components != 1 && components != 3) || length != 8 + components * 3) return false;
                     haveSize = true;
+                    if (components == 3 && jpeg[offset + 9] == 0x11 && jpeg[offset + 12] == 0x11 &&
+                        jpeg[offset + 15] == 0x11) heightOffset = offset + 3;
                 }
+                else if (marker == 0xdd) interval = length == 4 ? UInt16(jpeg, offset + 2) : 0;
                 else if (marker == 0xda)
                 {
                     if (!haveSize || length < 8) return false;
+                    // Reuse the mandatory validation pass. Unsupported layouts
+                    // and unusual restart sequences still use the full decoder.
+                    int columns = (width + 7) / 8, band = 0;
+                    if (index && heightOffset != 0 && interval > 0 && interval % columns == 0 &&
+                        length == 12 && jpeg[offset + 2] == 3 && offset + length <= 1024)
+                    {
+                        int rows = interval / columns * 8;
+                        int bands = (height + rows - 1) / rows;
+                        if (bands >= 2 && bands <= JpegRestarts.MaxBands)
+                            restarts = new JpegRestarts(heightOffset, offset + length, rows, bands);
+                    }
                     offset += length;
                     while (offset + 1 < count)
                     {
                         if (jpeg[offset++] != 255) continue;
                         int next = jpeg[offset++];
                         if (next == 255) { offset--; continue; }
-                        if (next == 0 || (next >= 0xd0 && next <= 0xd7)) continue;
+                        if (next == 0) continue;
+                        if (next >= 0xd0 && next <= 0xd7)
+                        {
+                            if (restarts != null && band < restarts.Ends.Length - 1 && next == 0xd0 + band)
+                                restarts.Ends[band++] = offset;
+                            else restarts = null;
+                            continue;
+                        }
+                        if (restarts != null && band == restarts.Ends.Length - 1) restarts.Ends[band] = offset;
+                        else restarts = null;
                         return next == 0xd9 && offset == count;
                     }
                     return false;
                 }
-                else if (marker != 0xc4 && marker != 0xdb && marker != 0xdd &&
+                else if (marker != 0xc4 && marker != 0xdb &&
                     !(marker >= 0xe0 && marker <= 0xef) && marker != 0xfe) return false;
                 offset += length;
             }
@@ -452,9 +644,65 @@ namespace LanDesktop.Direct
 
         public static void WriteFrame(Stream stream, int width, int height, byte[] jpeg, int length)
         {
+            WriteFrame(stream, width, height, jpeg, length, null, 0);
+        }
+
+        [DllImport("msvcrt.dll", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        private static extern int memcmp(ref byte left, ref byte right, UIntPtr length);
+
+        // Compare large blocks first, then refine the boundary down to 64 bytes.
+        // Changes near the start of an entropy scan often change its byte length,
+        // so match the suffix from the ends of the two actual payloads.
+        private static int MatchingBytes(byte[] a, int aLength, byte[] b, int bLength, int limit, bool suffix)
+        {
+            int same = 0;
+            for (int size = 65536; size >= 64; size >>= 2)
+            {
+                while (limit - same >= size)
+                {
+                    int x = suffix ? aLength - same - size : same;
+                    int y = suffix ? bLength - same - size : same;
+                    if (memcmp(ref a[x], ref b[y], (UIntPtr)size) != 0) break;
+                    same += size;
+                }
+            }
+            return same;
+        }
+
+        private static void Put24(byte[] data, int offset, int value)
+        {
+            data[offset] = (byte)(value >> 16);
+            Put16(data, offset + 1, value);
+        }
+
+        // The base is always the last image sent on this connection. Both
+        // queues remain free to discard frames, even for different-speed peers.
+        internal static int WriteFrame(Stream stream, int width, int height, byte[] jpeg, int length,
+            byte[] previous, int previousLength)
+        {
             CheckFrameSize(width, height, length);
-            if (jpeg == null || length > jpeg.Length || !MatchesJpeg(jpeg, width, height, length))
+            JpegRestarts unused;
+            if (jpeg == null || length > jpeg.Length || !MatchesJpeg(jpeg, width, height, length, out unused))
                 throw new InvalidDataException("桌面 JPEG 画面格式错误。");
+            if (previous != null && previousLength <= previous.Length && Math.Min(length, previousLength) >= 4096)
+            {
+                int limit = Math.Min(length, previousLength);
+                int prefix = MatchingBytes(jpeg, length, previous, previousLength, limit, false);
+                int suffix = MatchingBytes(jpeg, length, previous, previousLength, limit - prefix, true);
+                if (prefix + suffix >= Math.Max(2048, length / 16))
+                {
+                    byte[] delta = new byte[10];
+                    delta[0] = FrameDelta;
+                    Put24(delta, 1, length);
+                    Put24(delta, 4, prefix);
+                    Put24(delta, 7, suffix);
+                    stream.Write(delta, 0, delta.Length);
+                    int changed = length - prefix - suffix;
+                    if (changed > 0) stream.Write(jpeg, prefix, changed);
+                    stream.Flush();
+                    return delta.Length + changed;
+                }
+            }
             byte[] header = new byte[9];
             header[0] = (byte)'F';
             Put16(header, 1, width);
@@ -464,6 +712,7 @@ namespace LanDesktop.Direct
             stream.Write(header, 0, header.Length);
             stream.Write(jpeg, 0, length);
             stream.Flush();
+            return header.Length + length;
         }
 
         public static DesktopFrame ReadFrame(Stream stream)
@@ -471,16 +720,40 @@ namespace LanDesktop.Direct
             return ReadFrame(stream, ReadTag(stream));
         }
 
-        public static DesktopFrame ReadFrame(Stream stream, int tag)
+        public static DesktopFrame ReadFrame(Stream stream, int tag, DesktopFrame previous = null)
         {
-            byte[] header = ReadBytes(stream, 8);
-            if (tag != 'F') throw new InvalidDataException("无法识别桌面画面。");
-            int width = UInt16(header, 0), height = UInt16(header, 2);
-            int length = (UInt16(header, 4) << 16) | UInt16(header, 6);
-            CheckFrameSize(width, height, length);
-            byte[] jpeg = ReadBytes(stream, length);
-            if (!MatchesJpeg(jpeg, width, height, length)) throw new InvalidDataException("桌面 JPEG 画面格式错误。");
-            return new DesktopFrame(width, height, jpeg);
+            int width, height, length;
+            byte[] jpeg;
+            if (tag == FrameDelta && previous != null)
+            {
+                byte[] delta = ReadBytes(stream, 9);
+                width = previous.Width;
+                height = previous.Height;
+                length = (delta[0] << 16) | UInt16(delta, 1);
+                int prefix = (delta[3] << 16) | UInt16(delta, 4);
+                int suffix = (delta[6] << 16) | UInt16(delta, 7);
+                CheckFrameSize(width, height, length);
+                if (prefix + suffix > Math.Min(previous.Jpeg.Length, length))
+                    throw new InvalidDataException("桌面画面增量范围无效。");
+                jpeg = new byte[length];
+                Buffer.BlockCopy(previous.Jpeg, 0, jpeg, 0, prefix);
+                ReadExactly(stream, jpeg, prefix, length - prefix - suffix);
+                Buffer.BlockCopy(previous.Jpeg, previous.Jpeg.Length - suffix, jpeg, length - suffix, suffix);
+            }
+            else
+            {
+                byte[] header = ReadBytes(stream, 8);
+                if (tag != 'F') throw new InvalidDataException("无法识别桌面画面。");
+                width = UInt16(header, 0);
+                height = UInt16(header, 2);
+                length = (UInt16(header, 4) << 16) | UInt16(header, 6);
+                CheckFrameSize(width, height, length);
+                jpeg = ReadBytes(stream, length);
+            }
+            JpegRestarts restarts;
+            if (!MatchesJpeg(jpeg, width, height, length, out restarts, true))
+                throw new InvalidDataException("桌面 JPEG 画面格式错误。");
+            return new DesktopFrame(width, height, jpeg, restarts);
         }
 
         private static void CheckPointer(int x, int y, int width, int height, int kind)
@@ -683,14 +956,17 @@ namespace LanDesktop.Direct
             }
         }
 
-        public static void WriteInput(Stream stream, DesktopInput input)
+        public static void WriteInput(Stream stream, DesktopInput input, bool agent = false)
         {
-            if (!ValidInput(input)) throw new InvalidDataException("无法识别键鼠输入。");
-            byte[] bytes = new byte[7];
-            bytes[0] = (byte)input.Kind;
-            Put16(bytes, 1, input.X);
-            Put16(bytes, 3, input.Y);
-            Put16(bytes, 5, input.Value);
+            if (!ValidInput(input) || (agent && input.Kind >= InputKind.ReleaseAll))
+                throw new InvalidDataException("无法识别键鼠输入。");
+            int offset = agent ? 1 : 0;
+            byte[] bytes = new byte[7 + offset];
+            if (agent) bytes[0] = AgentInput;
+            bytes[offset] = (byte)input.Kind;
+            Put16(bytes, offset + 1, input.X);
+            Put16(bytes, offset + 3, input.Y);
+            Put16(bytes, offset + 5, input.Value);
             stream.Write(bytes, 0, bytes.Length);
             stream.Flush();
         }

@@ -29,7 +29,9 @@ $agentExe = Join-Path $out 'LanDesktopAgent.exe'
 $testDir = Join-Path $out 'checks'
 New-Item -ItemType Directory -Path $testDir -Force | Out-Null
 $art = Join-Path $root 'direct\ThixisArt.cs'
-$theme = @($art, (Join-Path $root 'direct\ThixisWindow.cs'), (Join-Path $root 'direct\Acrylic.cs'), (Join-Path $root 'direct\AcrylicControls.cs'))
+$edgeArt = Join-Path $root 'direct\DesktopEdgeArt.cs'
+$theme = @($art, $edgeArt, (Join-Path $root 'direct\DesktopEdgeStyle.cs'), (Join-Path $root 'direct\ThixisWindow.cs'),
+    (Join-Path $root 'direct\Acrylic.cs'), (Join-Path $root 'direct\AcrylicControls.cs'))
 $iconMaker = Join-Path $testDir 'ThixisIcon.exe'
 $icon = Join-Path $testDir 'Thixis.ico'
 Invoke-Compiler ($common + @('/target:exe', '/r:System.Drawing.dll', "/out:$iconMaker", $art, (Join-Path $root 'packaging\ThixisIcon.cs')))
@@ -57,20 +59,24 @@ $transferWindow = Join-Path $direct 'FileTransferWindow.cs'
 $overwriteDialog = Join-Path $direct 'AgentOverwriteDialog.cs'
 $controlCode = Join-Path $direct 'ControlCode.cs'
 $discovery = Join-Path $direct 'LanDiscovery.cs'
-$desktopSources = $theme + @('/r:System.Numerics.dll', $connection, $protocol, $controlCode, $discovery, $transfer, $agentTransfer, $transferWindow,
+$networkIdentity = Join-Path $direct 'TrustedNetwork.cs'
+$deviceIdentity = Join-Path $direct 'DesktopDeviceIdentity.cs'
+$desktopSources = $theme + @('/r:System.Numerics.dll', $connection, $protocol, $controlCode, $discovery, $networkIdentity, $transfer, $agentTransfer, $transferWindow,
     $overwriteDialog, (Join-Path $direct 'DesktopAttachment.cs'), (Join-Path $direct 'ClipboardWindow.cs'), (Join-Path $direct 'TerminalPairingDialog.cs'))
 $projectShared = @((Join-Path $direct 'ProjectProtocol.cs'), (Join-Path $direct 'ProjectWindow.cs'))
 $projectHost = @('/r:System.IO.Compression.dll', (Join-Path $direct 'ProjectArchive.cs'),
     (Join-Path $direct 'ProjectFiles.cs'), (Join-Path $direct 'ProjectSession.cs'),
     (Join-Path $direct 'ProjectServer.cs'), (Join-Path $direct 'ProjectSharing.cs'), (Join-Path $direct 'HostProjectWindow.cs'))
 $projectClient = @((Join-Path $direct 'SessionInfo.cs'), (Join-Path $direct 'ProjectClient.cs'), (Join-Path $direct 'ControllerProjectWindow.cs'))
-$viewerSources = $desktopPipe + $projectShared + $projectClient + @((Join-Path $direct 'DesktopAgentActions.cs'), (Join-Path $direct 'DesktopViewer.cs'), (Join-Path $direct 'ViewerSurface.cs'),
+$viewerSources = $desktopPipe + $projectShared + $projectClient + @((Join-Path $direct 'DesktopAgentActions.cs'), (Join-Path $direct 'DesktopViewer.cs'), (Join-Path $direct 'DesktopReconnect.cs'), (Join-Path $direct 'ViewerSurface.cs'),
     (Join-Path $direct 'PerformanceWindow.cs'),
     (Join-Path $direct 'GlassLens.cs'), (Join-Path $direct 'GlassToolbar.cs'),
     (Join-Path $direct 'SshTerminal.cs'), (Join-Path $direct 'SshAgentSession.cs'),
     (Join-Path $direct 'AgentWorkspace.cs'), (Join-Path $direct 'TerminalLauncher.cs'), (Join-Path $direct 'DesktopJpegDecoder.cs'))
-$hostSources = $packets + $projectShared + $projectHost + $hostPerformance + @('/r:System.ServiceProcess.dll', (Join-Path $direct 'DesktopHost.cs'), (Join-Path $direct 'HostShare.cs'),
-    (Join-Path $direct 'HostDesktop.cs'), (Join-Path $direct 'HostTerminalSetup.cs'), (Join-Path $direct 'HostTerminalWindow.cs'))
+$hostSources = $packets + $projectShared + $projectHost + $hostPerformance + @('/r:System.ServiceProcess.dll', $deviceIdentity, (Join-Path $direct 'DesktopHost.cs'), (Join-Path $direct 'HostShare.cs'),
+    (Join-Path $direct 'HostDesktop.cs'), (Join-Path $direct 'DesktopEdgeOverlay.cs'), (Join-Path $direct 'DesktopJpegBands.cs'),
+    (Join-Path $direct 'HostTerminalSetup.cs'), (Join-Path $direct 'HostTerminalWindow.cs'),
+    (Join-Path $direct 'SharedTerminalHost.cs'))
 Invoke-Compiler ($common + $gui + @("/out:$client", (Join-Path $root 'controller\Controller.cs')) + $desktopSources + $viewerSources)
 Invoke-Compiler ($common + $gui + @('/platform:x64', '/r:System.Security.dll', "/out:$hostExe", (Join-Path $root 'packaging\HostLauncher.cs')) + $desktopSources + $hostSources)
 Invoke-Compiler ($common + @('/platform:x64', '/target:exe', "/out:$agentExe") + $agentSources)
@@ -83,6 +89,11 @@ Invoke-Compiler ($common + @('/target:exe', '/main:ProtocolTests', '/r:System.Dr
     (Join-Path $direct 'tests\ProtocolTests.cs')))
 & $protocolTests
 if ($LASTEXITCODE -ne 0) { throw 'Direct desktop protocol checks failed.' }
+$edgeTests = Join-Path $testDir 'DesktopEdgeArtTests.exe'
+Invoke-Compiler ($common + @('/target:exe', '/r:System.Drawing.dll', "/out:$edgeTests", $edgeArt,
+    (Join-Path $direct 'tests\DesktopEdgeArtTests.cs')))
+& $edgeTests
+if ($LASTEXITCODE -ne 0) { throw 'Desktop edge rendering checks failed.' }
 $fileTests = Join-Path $testDir 'FileTransferTests.exe'
 Invoke-Compiler ($common + @('/target:exe', '/main:FileTransferTests', '/r:System.Drawing.dll',
     "/out:$fileTests", $protocol, $transfer, $agentTransfer, (Join-Path $direct 'tests\ProtocolTests.cs'),
@@ -94,6 +105,17 @@ Invoke-Compiler ($common + @('/target:exe', '/main:ControlCodeTests', '/r:System
     "/out:$codeTests", $protocol, $controlCode, (Join-Path $direct 'tests\ProtocolTests.cs'), (Join-Path $direct 'tests\ControlCodeTests.cs')))
 & $codeTests
 if ($LASTEXITCODE -ne 0) { throw 'Control code authentication checks failed.' }
+$identityTests = Join-Path $testDir 'DeviceIdentityTests.exe'
+Invoke-Compiler ($common + @('/target:exe', '/main:DeviceIdentityTests', '/define:THIXIS_CHECKS',
+    '/r:System.Drawing.dll', '/r:System.Numerics.dll', "/out:$identityTests", $protocol, $controlCode, $deviceIdentity,
+    (Join-Path $direct 'tests\ProtocolTests.cs'), (Join-Path $direct 'tests\DeviceIdentityTests.cs')))
+& $identityTests
+if ($LASTEXITCODE -ne 0) { throw 'Desktop device identity checks failed.' }
+$networkTests = Join-Path $testDir 'TrustedNetworkTests.exe'
+Invoke-Compiler ($common + @('/target:exe', "/out:$networkTests", $connection, $networkIdentity,
+    (Join-Path $direct 'tests\TrustedNetworkTests.cs')))
+& $networkTests
+if ($LASTEXITCODE -ne 0) { throw 'Trusted network checks failed.' }
 $discoveryTests = Join-Path $testDir 'DiscoveryTests.exe'
 Invoke-Compiler ($common + @('/target:exe', '/main:DiscoveryTests', "/out:$discoveryTests", $connection, $discovery,
     (Join-Path $direct 'tests\DiscoveryTests.cs')))
@@ -105,13 +127,18 @@ Invoke-Compiler ($common + @('/platform:x64', '/target:exe', '/r:System.Drawing.
 & $performanceTests
 if ($LASTEXITCODE -ne 0) { throw 'Host performance checks failed.' }
 $shareTests = Join-Path $testDir 'HostShareTests.exe'
-Invoke-Compiler ($common + @('/target:exe', '/main:HostShareTests', '/r:System.Numerics.dll', '/r:System.Drawing.dll',
-    "/out:$shareTests", $protocol, $controlCode, $transfer, $agentTransfer, (Join-Path $direct 'HostShare.cs'), (Join-Path $direct 'tests\HostShareTests.cs')) + $hostPerformance)
+Invoke-Compiler ($common + @('/target:exe', '/main:HostShareTests', '/define:THIXIS_CHECKS', '/r:System.Numerics.dll', '/r:System.Drawing.dll',
+    "/out:$shareTests", $deviceIdentity, $protocol, $controlCode, $transfer, $agentTransfer, (Join-Path $direct 'HostShare.cs'), (Join-Path $direct 'tests\HostShareTests.cs')) + $hostPerformance)
 & $shareTests --tcp
 if ($LASTEXITCODE -ne 0) { throw 'Host share checks failed.' }
+$terminalTests = Join-Path $testDir 'SharedTerminalHostTests.exe'
+Invoke-Compiler ($common + @('/target:exe', '/main:SharedTerminalHostTests', "/out:$terminalTests",
+    (Join-Path $direct 'SharedTerminalHost.cs'), (Join-Path $direct 'tests\SharedTerminalHostTests.cs')))
+& $terminalTests
+if ($LASTEXITCODE -ne 0) { throw 'Shared terminal listener checks failed.' }
 $viewerTests = Join-Path $testDir 'ViewerTests.exe'
 Invoke-Compiler ($common + @('/target:exe', '/main:ViewerTests', '/r:System.Drawing.dll', '/r:System.Windows.Forms.dll',
-    '/r:System.Numerics.dll', "/out:$viewerTests", $connection, $protocol, $controlCode, $transfer, $agentTransfer, $transferWindow,
+    '/r:System.Numerics.dll', "/out:$viewerTests", $connection, $protocol, $controlCode, $discovery, $networkIdentity, $transfer, $agentTransfer, $transferWindow,
     $overwriteDialog, (Join-Path $direct 'DesktopAttachment.cs'), (Join-Path $direct 'ClipboardWindow.cs'),
     (Join-Path $direct 'TerminalPairingDialog.cs'), (Join-Path $direct 'tests\ViewerTests.cs')) + $theme + $viewerSources)
 & $viewerTests
@@ -120,6 +147,11 @@ $desktopMcpTests = Join-Path $testDir 'DesktopMcpTests.exe'
 $mcpClient = Join-Path $direct 'tests\McpTestClient.cs'
 $mcpAgent = Join-Path $testDir 'McpTestAgent.exe'
 $mcpChecks = $common + @('/platform:x64', '/target:exe', '/define:THIXIS_CHECKS')
+$reconnectTests = Join-Path $testDir 'DesktopReconnectTests.exe'
+Invoke-Compiler ($mcpChecks + @('/main:DesktopReconnectTests', '/r:System.Drawing.dll', '/r:System.Windows.Forms.dll',
+    "/out:$reconnectTests", $deviceIdentity, (Join-Path $direct 'tests\DesktopReconnectTests.cs')) + $desktopSources + $viewerSources)
+& $reconnectTests
+if ($LASTEXITCODE -ne 0) { throw 'Desktop reconnect checks failed.' }
 Invoke-Compiler ($mcpChecks + @("/out:$mcpAgent") + $agentSources)
 Invoke-Compiler ($mcpChecks + @('/main:DesktopMcpTests',
     '/r:System.Drawing.dll', '/r:System.Windows.Forms.dll', "/out:$desktopMcpTests",
@@ -129,7 +161,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Paired desktop MCP checks failed.' }
 $projectTests = Join-Path $testDir 'ProjectTests.exe'
 Invoke-Compiler ($mcpChecks + @('/main:ProjectTests',
     '/r:System.Drawing.dll', '/r:System.Windows.Forms.dll', '/r:System.Numerics.dll', "/out:$projectTests",
-    $protocol, $controlCode, $transfer, $agentTransfer, $mcpClient, (Join-Path $direct 'HostShare.cs'),
+    $protocol, $controlCode, $deviceIdentity, $transfer, $agentTransfer, $mcpClient, (Join-Path $direct 'HostShare.cs'),
     (Join-Path $direct 'tests\HostShareTests.cs'), (Join-Path $direct 'tests\ProtocolTests.cs'),
     (Join-Path $direct 'tests\ProjectTests.cs')) +
     $theme + $desktopPipe + $projectShared + $projectClient + $projectHost + $hostPerformance)
@@ -138,11 +170,13 @@ if ($LASTEXITCODE -ne 0) { throw 'Project sandbox checks failed.' }
 $qualityTests = Join-Path $testDir 'CaptureQualityTests.exe'
 Invoke-Compiler ($common + @('/platform:x64', '/target:exe', '/main:CaptureQualityTests', '/r:System.Drawing.dll',
     '/r:System.Windows.Forms.dll', "/out:$qualityTests", $protocol, (Join-Path $direct 'HostDesktop.cs'),
+    (Join-Path $direct 'DesktopJpegBands.cs'), (Join-Path $direct 'DesktopJpegDecoder.cs'),
+    (Join-Path $direct 'tests\OffscreenPage.cs'),
     (Join-Path $direct 'tests\CaptureQualityTests.cs')))
 & $qualityTests
 if ($LASTEXITCODE -ne 0) { throw 'Desktop capture quality checks failed.' }
 $windowTests = Join-Path $testDir 'FileWindowTests.exe'
-Invoke-Compiler ($common + @('/platform:x64', '/target:exe', '/main:FileWindowTests', '/r:System.Security.dll',
+Invoke-Compiler ($common + @('/platform:x64', '/target:exe', '/main:FileWindowTests', '/define:THIXIS_CHECKS', '/r:System.Security.dll',
     '/r:System.Drawing.dll', '/r:System.Windows.Forms.dll', "/out:$windowTests",
     (Join-Path $direct 'tests\ProtocolTests.cs'), (Join-Path $direct 'tests\FileWindowTests.cs')) + $desktopSources + $hostSources)
 if ($TestFileWindow) {

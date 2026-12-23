@@ -88,6 +88,7 @@ namespace LanDesktop.Direct
         private readonly Stream transport;
         private readonly object writeGate;
         private readonly Action<Stream> beforePacket;
+        private readonly Func<bool> canStartTransfer;
         private readonly Action<Exception> onTransportError;
         private readonly Queue<Record> control = new Queue<Record>();
         private readonly byte[] sendBuffer = new byte[DataHeader + ChunkSize], receiveBuffer = new byte[ChunkSize];
@@ -105,7 +106,7 @@ namespace LanDesktop.Direct
 
         public FileTransfer(Stream stream, object writeGate, Action<Exception> onTransportError,
             bool agentClient = false, string agentRoot = null, Action<Stream> beforePacket = null,
-            bool agentV2 = false, bool trustedController = false)
+            bool agentV2 = false, bool trustedController = false, Func<bool> canStartTransfer = null)
         {
             if (stream == null || writeGate == null || onTransportError == null)
                 throw new ArgumentNullException();
@@ -113,6 +114,7 @@ namespace LanDesktop.Direct
             AgentClient = agentClient;
             AgentV2 = agentV2;
             this.trustedController = trustedController;
+            this.canStartTransfer = canStartTransfer;
             this.agentRoot = agentRoot;
             transport = stream;
             this.writeGate = writeGate;
@@ -214,6 +216,7 @@ namespace LanDesktop.Direct
 
         public void Send(string localFile)
         {
+            if (canStartTransfer != null && !canStartTransfer()) throw new IOException("请通过最后加入的控制端传输文件。");
             lock (gate) BeginSend(localFile, Kind.Offer);
         }
 
@@ -241,6 +244,7 @@ namespace LanDesktop.Direct
 
         public void Accept(Guid offerId, string newLocalDestination)
         {
+            if (canStartTransfer != null && !canStartTransfer()) throw new IOException("请通过最后加入的控制端传输文件。");
             lock (gate)
             {
                 if (incoming == null || incoming.Id != offerId || destination != null || overwrite != null) return;
@@ -511,6 +515,7 @@ namespace LanDesktop.Direct
         {
             if (kind == Kind.Offer)
             {
+                if (canStartTransfer != null && !canStartTransfer()) { Enqueue(Kind.Decline, offer); return; }
                 if (incoming != null) throw new InvalidDataException("同一发送方向已有文件传输。");
                 incoming = offer;
                 return;

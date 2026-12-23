@@ -1,7 +1,5 @@
 using System;
-using System.Collections;
 using System.Drawing;
-using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -70,57 +68,6 @@ namespace LanDesktop.Direct
         }
     }
 
-    internal static class HostNetworkIdentity
-    {
-        // Typed Network List Manager interfaces preserve GUIDs which IDispatch cannot marshal.
-        [ComImport, Guid("DCB00000-570F-4A9B-8D69-199FDBA5723B"), InterfaceType(ComInterfaceType.InterfaceIsDual)]
-        private interface NetworkList
-        {
-            object GetNetworks(int flags);
-            object GetNetwork(Guid id);
-            [return: MarshalAs(UnmanagedType.Interface)] object GetNetworkConnections();
-        }
-        [ComImport, Guid("DCB00005-570F-4A9B-8D69-199FDBA5723B"), InterfaceType(ComInterfaceType.InterfaceIsDual)]
-        private interface Connection
-        {
-            Profile GetNetwork();
-            bool IsConnectedToInternet { [return: MarshalAs(UnmanagedType.VariantBool)] get; }
-            bool IsConnected { [return: MarshalAs(UnmanagedType.VariantBool)] get; }
-            int GetConnectivity();
-            Guid GetConnectionId();
-            Guid GetAdapterId();
-        }
-        [ComImport, Guid("DCB00002-570F-4A9B-8D69-199FDBA5723B"), InterfaceType(ComInterfaceType.InterfaceIsDual)]
-        private interface Profile
-        {
-            string GetName();
-            void SetName(string value);
-            string GetDescription();
-            void SetDescription(string value);
-            Guid GetNetworkId();
-        }
-
-        public static string Read(LanSubnet local)
-        {
-            Guid adapterId = Guid.Empty;
-            foreach (NetworkInterface adapter in NetworkInterface.GetAllNetworkInterfaces())
-                if (adapter.Supports(NetworkInterfaceComponent.IPv4) &&
-                    adapter.GetIPProperties().GetIPv4Properties().Index == local.InterfaceIndex &&
-                    Guid.TryParse(adapter.Id, out adapterId)) break;
-            if (adapterId == Guid.Empty) return null;
-            NetworkList manager = (NetworkList)Activator.CreateInstance(Type.GetTypeFromCLSID(
-                new Guid("DCB00C01-570F-4A9B-8D69-199FDBA5723B")));
-            foreach (Connection connection in (IEnumerable)manager.GetNetworkConnections())
-            {
-                if (!connection.IsConnected || connection.GetAdapterId() != adapterId) continue;
-                Guid profileId = connection.GetNetwork().GetNetworkId();
-                if (profileId != Guid.Empty) return profileId + "/" + adapterId + "/" +
-                    Ipv4.Format(local.Address) + "/" + Ipv4.Format(local.Mask);
-            }
-            return null;
-        }
-    }
-
     internal sealed class HostWindow : AcrylicWindow
     {
         private const string Title = "Thixis · 被控端";
@@ -145,7 +92,11 @@ namespace LanDesktop.Direct
         private readonly CheckBox autoStart = new AcrylicCheckBox {
             Text = "下次打开被控端时自动开始共享" };
         private readonly Timer timer = new Timer { Interval = 400 };
+        private readonly Timer presenceTimer = new Timer { Interval = 100 };
+        private readonly DesktopEdgeOverlay desktopEdge = new DesktopEdgeOverlay();
         private HostShare share;
+        private bool waitingForNetwork;
+        private readonly System.Diagnostics.Stopwatch projectRetry = new System.Diagnostics.Stopwatch();
         private FileTransfer activeFiles;
         private FileTransferWindow fileWindow;
         // Read by the capture thread. Only the UI thread creates or destroys window handles.
@@ -281,7 +232,7 @@ namespace LanDesktop.Direct
             panel.Controls.Add(permissions, 0, 6);
 
             start.Click += delegate { StartSharing(); };
-            stop.Click += delegate { StopSharing(projectSharing.KeepAfterDesktop ?
+            stop.Click += delegate { StopSharing(projectSharing.Server != null && projectSharing.KeepAfterDesktop ?
                 "桌面共享已停止，Agent 项目仍在共享。" : "桌面和 Agent 共享已停止。"); };
             allow.Click += delegate { Answer(true); };
             decline.Click += delegate { Answer(false); };
@@ -345,13 +296,15 @@ namespace LanDesktop.Direct
                 catch (Exception) { status.Text = "未能读取上次的控制码，请重新设置。"; }
                 if (pairing.Text.Length == 0) pairing.Focus(); else start.Focus();
             };
+            presenceTimer.Tick += delegate { RefreshPresence(); };
             timer.Tick += delegate {
+                if (share != null) share.CheckLocalState();
+                CheckSharedNetwork();
                 if (projectSharing.Server != null && (projectSharing.Server.Stopped || !HostDesktop.Available()))
                 {
                     StopAllSharing("共享已停止，请检查本机桌面和网络。");
                     return;
                 }
-                if (share != null) share.CheckLocalState();
                 RefreshOfferNotice();
             };
             FormClosing += delegate {
@@ -359,11 +312,12 @@ namespace LanDesktop.Direct
                 if (projectWindow != null) projectWindow.Close();
                 projectSharing.Dispose();
                 timer.Stop();
+                ClearPresence();
                 if (terminalWindow != null) terminalWindow.Close();
                 if (clipboardWindow != null) clipboardWindow.Close();
                 if (share != null) share.Stop("窗口已关闭。");
             };
-            FormClosed += delegate { timer.Dispose(); };
+            FormClosed += delegate { timer.Dispose(); presenceTimer.Dispose(); desktopEdge.Dispose(); };
         }
 
         protected override void OnHandleCreated(EventArgs e)
@@ -477,10 +431,10 @@ namespace LanDesktop.Direct
             networks.Enabled = refresh.Enabled = share == null && !active && projectWindow == null;
             independent.Visible = share == null && !active;
             timer.Enabled = active || share != null;
-            projects.Text = !active ? "Agent 项目" : projectSharing.Projects.Count == 0 ?
+            projects.Text = !active ? (projectSharing.WithDesktop ? "Agent 项目 · 已暂停" : "Agent 项目") : projectSharing.Projects.Count == 0 ?
                 "Agent 项目 · 已开启，添加文件夹" : "Agent 项目 · 共享中 (" + projectSharing.Projects.Count + ")";
             start.Text = active ? "开始桌面共享" : "共享桌面和 Agent";
-            stop.Text = projectSharing.KeepAfterDesktop ? "停止桌面共享" : "停止桌面和 Agent";
+            stop.Text = active && projectSharing.KeepAfterDesktop ? "停止桌面共享" : "停止桌面和 Agent";
             if (share == null)
             {
                 Brand.State(active ? "仅共享 Agent" : "未共享", active ? Thixis.Ready : Thixis.Muted);
@@ -575,10 +529,59 @@ namespace LanDesktop.Direct
                 Ipv4.Format(((InterfaceItem)networks.SelectedItem).Local.Address) + " 和控制码即可连接。";
         }
 
+        // The accept worker owns the sockets. Follow its current binding from
+        // the UI thread so project grants and the editor move together.
+        private void CheckSharedNetwork()
+        {
+            LanSubnet local;
+            if (share == null || !stop.Enabled || !share.TryGetBinding(out local)) return;
+            var selected = (InterfaceItem)networks.SelectedItem;
+            if (local == null)
+            {
+                if (waitingForNetwork) return;
+                waitingForNetwork = true;
+                autoStart.Enabled = false;
+                ClearPresence();
+                connectedPeer = null;
+                SetFiles(null);
+                projectSharing.RebindDesktop(null);
+                Text = "Thixis · 等待原网络恢复 · " + Environment.MachineName;
+                Brand.State("等待网络", Thixis.Muted);
+                status.Text = "共享已暂停，等待原网络恢复。两分钟后仍未恢复将停止共享。";
+                return;
+            }
+            bool restored = waitingForNetwork || selected.Local != local;
+            if (!restored && projectSharing.Server != null && !projectSharing.Server.Stopped) return;
+            if (!restored && projectSharing.Server == null && projectRetry.IsRunning &&
+                projectRetry.ElapsedMilliseconds < 10000) return;
+            if (restored)
+            {
+                waitingForNetwork = false;
+                autoStart.Enabled = true;
+                networks.Items[networks.SelectedIndex] = new InterfaceItem(local);
+                if (projectWindow != null) projectWindow.UpdateNetwork(local);
+                if (connectedPeer == null)
+                {
+                    Text = "Thixis · 正在共享 · " + Environment.MachineName;
+                    Brand.State("等待连接", Accent);
+                    status.Text = "原网络已恢复，当前地址 " + Ipv4.Format(local.Address) + "。" + WaitingMessage();
+                }
+            }
+            try
+            {
+                projectSharing.RebindDesktop(local, share.ProjectNetwork(local));
+                projectRetry.Reset();
+            }
+            catch (Exception ex)
+            {
+                projectRetry.Restart();
+                status.Text = "项目共享暂未恢复，稍后重试。" + ex.Message;
+            }
+        }
+
         private static string ReadIdentity(InterfaceItem item)
         {
-            try { return HostNetworkIdentity.Read(item.Local); }
-            catch (Exception) { return null; }
+            return item == null ? null : TrustedNetwork.StartupIdentity(item.Local);
         }
 
         private void SetAutoStartChecked(bool value)
@@ -656,6 +659,10 @@ namespace LanDesktop.Direct
 
         private void Idle(string message)
         {
+            waitingForNetwork = false;
+            autoStart.Enabled = true;
+            projectRetry.Reset();
+            ClearPresence();
             SetFiles(null);
             pairing.UseSystemPasswordChar = !Legacy;
             pairing.ReadOnly = Legacy;
@@ -684,6 +691,7 @@ namespace LanDesktop.Direct
         {
             if (share == null) return;
             share.Stop(reason);
+            ClearPresence();
             projectSharing.EndDesktop();
             SetFiles(null);
             Brand.State("正在停止", Thixis.Muted);
@@ -736,52 +744,99 @@ namespace LanDesktop.Direct
             });
         }
 
-        public IDisposable StartAttachedService(HostShare source, uint local, uint peer, string key, bool clipboard)
+        public IDisposable StartAttachedService(HostShare source, uint local, uint peer, string key, bool clipboard,
+            IntPtr owner, out Task exited)
         {
+            exited = null;
             string name = clipboard ? "剪贴板" : "终端";
             try
             {
-                var service = new AttachedService(Ipv4.Format(local), Ipv4.Format(peer), key, clipboard, delegate {
-                    Dispatch(source, delegate { UpdateAttachedState(clipboard, false); });
+                if (!clipboard)
+                {
+                    var terminal = SharedTerminalHost.Open(Ipv4.Format(local), Ipv4.Format(peer), key);
+                    exited = terminal.Exited;
+                    return terminal;
+                }
+                var service = new AttachedClipboard(Ipv4.Format(local), Ipv4.Format(peer), key, delegate {
+                    Dispatch(source, delegate { if (source.IsServiceOwner(owner)) UpdateClipboard(false); });
                 });
-                Dispatch(source, delegate { UpdateAttachedState(clipboard, true); });
+                Dispatch(source, delegate { if (source.IsServiceOwner(owner)) UpdateClipboard(true); });
                 return service;
             }
             catch (Exception ex)
             {
-                Dispatch(source, delegate { status.Text = "无法开启" + name + "。" + ex.Message; });
+                Dispatch(source, delegate {
+                    if (stop.Enabled && connectedPeer != null && (!clipboard || source.IsServiceOwner(owner)))
+                        status.Text = "无法开启" + name + "。" + ex.Message;
+                });
                 return null;
             }
         }
 
-        private bool sharingTerminal, sharingClipboard;
+        private bool sharingClipboard;
+        private int viewerCount;
 
-        private void UpdateAttachedState(bool clipboard, bool active)
+        private void RefreshPresence()
         {
-            if (clipboard) sharingClipboard = active;
-            else sharingTerminal = active;
-            string services = "桌面" + (sharingTerminal ? "、终端" : "") + (sharingClipboard ? "、剪贴板" : "");
-            Text = "Thixis · 共享" + services + "给 " + connectedPeer;
-            if (stop.Enabled) status.Text = connectedPeer + " 正在使用" + services + "。停止桌面共享可同时断开。";
+            if (share == null || !stop.Enabled || connectedPeer == null) { ClearPresence(); return; }
+            DesktopPresence state = share.PollPresence();
+            if (state.Connected == 0) { ClearPresence(); return; }
+            Brand.Connected(state);
+            desktopEdge.Update(state);
         }
 
-        public void ShowConnected(HostShare source, string address)
+        private void ClearPresence()
+        {
+            presenceTimer.Stop();
+            desktopEdge.Update(null);
+        }
+
+        public void RefreshTerminals(HostShare source)
+        {
+            Dispatch(source, delegate { if (stop.Enabled && connectedPeer != null) ShowDesktopState(); });
+        }
+
+        private void UpdateClipboard(bool active)
+        {
+            sharingClipboard = active;
+            ShowDesktopState();
+        }
+
+        private void ShowDesktopState()
+        {
+            int terminals = share.TerminalCount;
+            string services = "桌面" + (terminals == 0 ? "" : "、终端" + (viewerCount > 1 ? "（" + terminals + " 人）" : "")) +
+                (sharingClipboard ? "、剪贴板" : "");
+            string count = viewerCount + "/" + DesktopProtocol.MaxViewers + " 个控制端在线";
+            Text = "Thixis · 共享" + services + " · " + count;
+            status.Text = viewerCount == 1 ? connectedPeer + " 正在使用" + services + "。" :
+                count + "，均可操作。发生冲突时后加入者优先，" + connectedPeer + " 优先级最高。";
+        }
+
+        public void ShowConnected(HostShare source, string address, int count, bool changed, FileTransfer transfer)
         {
             Dispatch(source, delegate
             {
                 if (!stop.Enabled) return;
-                Brand.State("正在共享", Thixis.Ready);
                 connectedPeer = address;
-                sharingTerminal = sharingClipboard = false;
+                viewerCount = count;
+                presenceTimer.Start();
+                RefreshPresence();
+                if (changed) sharingClipboard = false;
+                status.ForeColor = Accent;
                 if (!Legacy)
                 {
                     pairing.UseSystemPasswordChar = true;
                     codeAction.Symbol = Glyph.Eye;
                     codeAction.Text = "显示";
+                    ShowDesktopState();
                 }
-                Text = "Thixis · 正在共享给 " + address;
-                status.ForeColor = Accent;
-                status.Text = address + (Legacy ? " 正在临时控制本机主屏幕。" : " 已通过控制码认证，可管理桌面及共享设置。");
+                else
+                {
+                    Text = "Thixis · 正在共享给 " + address;
+                    status.Text = address + " 正在临时控制本机主屏幕。";
+                }
+                if (changed) SetFiles(transfer);
             });
         }
 
@@ -899,7 +954,8 @@ namespace LanDesktop.Direct
         {
             Dispatch(source, delegate
             {
-                if (!stop.Enabled) return;
+                if (!stop.Enabled || waitingForNetwork) return;
+                ClearPresence();
                 connectedPeer = null;
                 SetFiles(null);
                 Text = "Thixis · 正在共享 · " + Environment.MachineName;
@@ -914,7 +970,7 @@ namespace LanDesktop.Direct
             Dispatch(source, delegate
             {
                 share = null;
-                if (!HostDesktop.Available()) projectSharing.Stop();
+                if (waitingForNetwork || !HostDesktop.Available()) projectSharing.Stop();
                 else projectSharing.EndDesktop();
                 Idle(message);
             });

@@ -5,6 +5,7 @@ using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using LanDesktop.Controller;
 using LanDesktop.Direct;
 
 internal static class CaptureQualityTests
@@ -46,6 +47,58 @@ internal static class CaptureQualityTests
                     throw new Exception("Absolute mouse position missed pixel " + pixel + " of " + extent);
             }
             Check(true, "Every primary display pixel is reachable at " + extent);
+        }
+    }
+
+    private static void FittedMotion()
+    {
+        Size screen = new Size(2560, 1440);
+        Size native = new Size(DesktopProtocol.MaxDimension, DesktopProtocol.MaxDimension);
+        long step = Stopwatch.Frequency / 90;
+        using (var page = new Bitmap(screen.Width, screen.Height + 64))
+        using (var jpeg = new MemoryStream())
+        using (var capture = new DesktopCapture())
+        {
+            using (Graphics g = Graphics.FromImage(page))
+            {
+                g.Clear(Color.White);
+                for (int y = 0; y < page.Height; y += 31)
+                    g.FillRectangle(Brushes.Teal, 0, y, page.Width, 16);
+            }
+            using (var source = new OffscreenPage(page))
+            {
+                long now = 0;
+                for (int i = 0; i < 7; i++, now += step)
+                {
+                    int tier = i < 3 ? 0 : 2;
+                    var target = capture.Sample(source.Dc, new Rectangle(new Point(0, 7 * i), screen), screen, tier, now);
+                    Check(capture.EncodePreparedFrame(jpeg, now, tier), "real offscreen scroll " + i);
+                    Size expected = i < 2 ? screen : i == 2 ? new Size(1920, 1080) : new Size(1280, 720);
+                    Check(target == expected && RoundTrip(target.Width, target.Height, jpeg.ToArray()).Width == expected.Width,
+                        "fitted motion size survives DIB replacement " + i);
+                }
+                var final = new Rectangle(new Point(0, 42), screen);
+                Check(capture.Sample(source.Dc, final, screen, 2, now) == new Size(1280, 720) &&
+                    !capture.EncodePreparedFrame(jpeg, now, 2), "no redundant preview on stopping");
+                now += Stopwatch.Frequency / 5;
+                Check(capture.Sample(source.Dc, final, screen, 2, now) == screen &&
+                    capture.EncodePreparedFrame(jpeg, now, 2) && !capture.FastScale(now),
+                    "restore the complete 2K desktop without further input");
+                byte[] detail = jpeg.ToArray();
+                capture.Sample(source.Dc, final, screen, 2, now + step);
+                Check(!capture.EncodePreparedFrame(jpeg, now + step, 2), "exactly one final detail frame");
+                now += 2 * step;
+                Check(capture.Sample(source.Dc, final, native, 3, now) == screen &&
+                    capture.EncodePreparedFrame(jpeg, now, 3) && detail.SequenceEqual(jpeg.ToArray()),
+                    "unchanged 100% still quality on slowest tier");
+                for (int i = 0; i < 4; i++)
+                {
+                    now += step;
+                    Check(capture.Sample(source.Dc, new Rectangle(new Point(0, i * 7), screen), native, 3, now) == screen &&
+                        capture.EncodePreparedFrame(jpeg, now, 3) && HasFullChroma(jpeg.ToArray()),
+                        "100% motion stays native 4:4:4 at all times");
+                }
+            }
         }
     }
 
@@ -171,6 +224,100 @@ internal static class CaptureQualityTests
         }
     }
 
+    private static DesktopFrame RoundTrip(int width, int height, byte[] data)
+    {
+        using (var wire = new MemoryStream())
+        {
+            DesktopProtocol.WriteFrame(wire, width, height, data);
+            wire.Position = 0;
+            return DesktopProtocol.ReadFrame(wire);
+        }
+    }
+
+    [DllImport("msvcrt.dll", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern int memcmp(IntPtr a, IntPtr b, UIntPtr length);
+
+    private static bool SamePixels(Bitmap a, Bitmap b)
+    {
+        var bounds = new Rectangle(Point.Empty, a.Size);
+        BitmapData left = a.LockBits(bounds, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+        try
+        {
+            BitmapData right = b.LockBits(bounds, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+            try
+            {
+                UIntPtr length = new UIntPtr((uint)(bounds.Width * 3));
+                for (int y = 0; y < bounds.Height; y++)
+                    if (memcmp(IntPtr.Add(left.Scan0, y * left.Stride),
+                        IntPtr.Add(right.Scan0, y * right.Stride), length) != 0) return false;
+                return true;
+            }
+            finally { b.UnlockBits(right); }
+        }
+        finally { a.UnlockBits(left); }
+    }
+
+    private static void ParallelJpeg()
+    {
+        using (var encoder = new DesktopJpegEncoder())
+        using (var decoder = new DesktopJpegDecoder())
+        using (var jpeg = new MemoryStream())
+        {
+            Bitmap retired = null;
+            try
+            {
+                foreach (Size size in new[] { new Size(2560, 1440), new Size(2559, 1439), new Size(721, 1281),
+                    new Size(3840, 2160), new Size(511, 103) })
+                using (var image = new Bitmap(size.Width, size.Height, PixelFormat.Format24bppRgb))
+                {
+                    using (Graphics g = Graphics.FromImage(image))
+                    {
+                        g.Clear(Color.White);
+                        for (int y = 0; y < size.Height; y += 33)
+                            g.FillRectangle(Brushes.DarkBlue, y % 43, y, size.Width, 15);
+                        g.FillRectangle(Brushes.Red, 0, size.Height - 1, size.Width, 1);
+                    }
+                    BitmapData source = image.LockBits(new Rectangle(Point.Empty, size),
+                        ImageLockMode.ReadOnly, image.PixelFormat);
+                    try { encoder.Encode(jpeg, source.Scan0, source.Stride, image); }
+                    finally { image.UnlockBits(source); }
+                    byte[] bytes = jpeg.ToArray();
+                    var frame = RoundTrip(size.Width, size.Height, bytes);
+                    Check(HasFullChroma(bytes), "Preserve 4:4:4 for " + size);
+                    bool parallel = Environment.ProcessorCount >= 2 && size.Width > 511;
+                    Check((frame.Restarts != null) == parallel, "Index complete MCU rows for " + size);
+                    Bitmap previous = retired;
+                    retired = decoder.Decode(frame, retired);
+                    Check(retired.Size == size && retired != previous, "Replace retired image on size change");
+                    Check(decoder.Decode(frame, retired) == retired, "Recycle a retired matching bitmap");
+                    Check(bytes.SequenceEqual(frame.Jpeg), "Parallel decode must not modify the screenshot");
+                    using (Bitmap full = decoder.Decode(new DesktopFrame(size.Width, size.Height, bytes)))
+                        Check(SamePixels(retired, full), "Parallel and ordinary decoding differ for " + size);
+                    using (var stream = new MemoryStream(bytes, false))
+                    using (var legacy = (Bitmap)Image.FromStream(stream, false, true))
+                    {
+                        Color edge = legacy.GetPixel(size.Width / 2, size.Height - 1);
+                        Check(legacy.Size == size && edge.R > 200 && edge.G < 40,
+                            "Standard viewer can decode through the last row of " + size);
+                    }
+                    if (!parallel || size.Width != 2560) continue;
+                    var scan = frame.Restarts;
+                    byte[] invalid = (byte[])bytes.Clone();
+                    invalid[scan.Ends[0] - 1] = 0xd6;
+                    Check(RoundTrip(size.Width, size.Height, invalid).Restarts == null,
+                        "An out-of-order restart marker must disable the parallel path");
+                    // Keep a valid marker layout, but remove the first band's entropy data.
+                    byte[] missing = bytes.Take(scan.HeaderBytes).Concat(bytes.Skip(scan.Ends[0] - 2)).ToArray();
+                    bool rejected = false;
+                    try { using (decoder.Decode(RoundTrip(size.Width, size.Height, missing))) { } }
+                    catch (InvalidDataException) { rejected = true; }
+                    Check(rejected, "Refuse an incomplete band instead of displaying stale pixels");
+                }
+            }
+            finally { if (retired != null) retired.Dispose(); }
+        }
+    }
+
     private static void UnchangedFrames()
     {
         // The two bitmaps have identical byte counts and backing data but different
@@ -220,6 +367,63 @@ internal static class CaptureQualityTests
         finally { Marshal.FreeHGlobal(pixels); }
     }
 
+    [DllImport("user32.dll")]
+    private static extern uint GetGuiResources(IntPtr process, uint flags);
+
+    private static void AlternatingBuffers()
+    {
+        // Exercise the actual selected DIBs without reading the user's screen.
+        using (Process process = Process.GetCurrentProcess())
+        using (var jpeg = new MemoryStream())
+        {
+            uint before = GetGuiResources(process.Handle, 0);
+            using (var capture = new DesktopCapture())
+            {
+                long second = Stopwatch.Frequency, now = 0;
+                foreach (Size size in new[] { new Size(2560, 1440), new Size(1440, 2560),
+                    new Size(2559, 1439), new Size(511, 103) })
+                {
+                    int stride = (size.Width * 3 + 3) & ~3;
+                    byte[] image = new byte[stride * size.Height];
+                    IntPtr first = capture.PrepareFrame(IntPtr.Zero, size.Width, size.Height);
+                    Marshal.Copy(image, 0, first, image.Length);
+                    Check(capture.EncodePreparedFrame(jpeg, now, false), "First DIB after geometry change " + size);
+                    IntPtr next = capture.PrepareFrame(IntPtr.Zero, size.Width, size.Height);
+                    Marshal.Copy(image, 0, next, image.Length);
+                    Check(first != next && !capture.EncodePreparedFrame(jpeg, now + 1, false),
+                        "Keep the published DIB untouched when suppressing duplicates");
+                    Check(capture.PrepareFrame(IntPtr.Zero, size.Width, size.Height) == next,
+                        "An unchanged DIB remains the next capture target");
+                    Marshal.WriteByte(next, (size.Height - 1) * stride + size.Width * 3 - 1, 255);
+                    Check(capture.EncodePreparedFrame(jpeg, now + 2, false), "Last pixel of a padded DIB changed");
+                    Check(capture.PrepareFrame(IntPtr.Zero, size.Width, size.Height) == first,
+                        "Published DIB alternates only on change");
+
+                    byte[] row = new byte[stride];
+                    new Random(13).NextBytes(row);
+                    for (int y = 0; y < size.Height; y++) Buffer.BlockCopy(row, 0, image, y * stride, stride);
+                    Marshal.Copy(image, 0, first, image.Length);
+                    Check(capture.EncodePreparedFrame(jpeg, now + 3, true) && capture.FastScale(now + 4),
+                        "Large changes enter motion quality");
+                    byte[] preview = jpeg.ToArray();
+                    next = capture.PrepareFrame(IntPtr.Zero, size.Width, size.Height);
+                    Marshal.Copy(image, 0, next, image.Length);
+                    now += second;
+                    Check(capture.EncodePreparedFrame(jpeg, now, true) && !preview.SequenceEqual(jpeg.ToArray()),
+                        "Stable DIB receives one detailed frame");
+                    byte[] detail = jpeg.ToArray();
+                    capture.PrepareFrame(IntPtr.Zero, size.Width, size.Height);
+                    Check(!capture.EncodePreparedFrame(jpeg, now + 1, false), "No redundant detail frame");
+                    capture.RequestFrame();
+                    Check(capture.EncodePreparedFrame(jpeg, now + 2, false) && detail.SequenceEqual(jpeg.ToArray()),
+                        "A new viewer gets a complete frame even on an idle desktop");
+                    now += second;
+                }
+            }
+            Check(GetGuiResources(process.Handle, 0) <= before, "Release DIBs and DCs across resizes and disposal");
+        }
+    }
+
     private static void PointerOnlyMotion()
     {
         const int width = 1920, height = 1080, stride = width * 3;
@@ -259,6 +463,27 @@ internal static class CaptureQualityTests
                 Check(capture.EncodeChangedFrame(jpeg, pixels, stride, source, second + second / 90, true) &&
                     !capture.FastScale(second + second / 90) && original.SequenceEqual(jpeg.ToArray()),
                     "Rapid hover changes on a slow link preserve the exact still-image quality");
+                // The sender can skip captures. The receiver can skip display.
+                // Both must build each patch from the last image on the wire.
+                DesktopFrame previous = RoundTrip(width, height, original);
+                for (int i = 1; i <= 6; i++)
+                {
+                    Marshal.WriteByte(pixels, (780 + i) * stride + 800, 87);
+                    Check(capture.EncodeChangedFrame(jpeg, pixels, stride, source, second + second * (i + 1) / 90),
+                        "small change reaches JPEG");
+                    if ((i & 1) != 0) continue;
+                    wire.SetLength(0);
+                    int sent = DesktopProtocol.WriteFrame(wire, width, height, jpeg.GetBuffer(), (int)jpeg.Length,
+                        previous.Jpeg, previous.Jpeg.Length);
+                    Check(sent == wire.Length && sent < jpeg.Length / 2, "local edit avoids a full-frame write");
+                    wire.Position = 0;
+                    int tag = DesktopProtocol.ReadTag(wire);
+                    DesktopFrame current = DesktopProtocol.ReadFrame(wire, tag, previous);
+                    Check(tag == DesktopProtocol.FrameDelta && wire.Position == wire.Length &&
+                        current.Jpeg.SequenceEqual(jpeg.ToArray()) && !Object.ReferenceEquals(previous.Jpeg, current.Jpeg),
+                        "independent, byte-identical reconstructed frame");
+                    previous = current;
+                }
             }
         }
         finally { Marshal.FreeHGlobal(pixels); }
@@ -267,10 +492,13 @@ internal static class CaptureQualityTests
     public static void Main()
     {
         CaptureSizes();
+        FittedMotion();
         MousePixels();
         PointerSampling();
         PointerOnlyMotion();
         UnchangedFrames();
+        ParallelJpeg();
+        AlternatingBuffers();
         using (DesktopJpegEncoder encoder = new DesktopJpegEncoder())
         {
             CheckStrokes(encoder, 256, 88);

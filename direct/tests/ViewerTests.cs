@@ -36,6 +36,23 @@ internal static class ViewerTests
         Check(ViewerSurface.Map(new Rectangle(2, 3, 1, 1), new Point(2, 3), false, out position) &&
             position == Point.Empty, "one pixel");
         Check(!ViewerSurface.Map(Rectangle.Empty, Point.Empty, true, out position), "zero area");
+
+        // Include a 16:10 laptop, odd-width window, ultrawide and portrait monitor.
+        Size[] modes = { new Size(1280, 720), new Size(1920, 1080), new Size(2560, 1440),
+            new Size(2560, 1600), new Size(2559, 1439), new Size(3440, 1440), new Size(1440, 2560), new Size(3840, 2160) };
+        foreach (Size source in modes)
+        foreach (Size viewport in modes)
+        {
+            Rectangle fit = ViewerSurface.Fit(viewport, source);
+            Check(new Rectangle(Point.Empty, viewport).Contains(fit) &&
+                (fit.Width == viewport.Width || fit.Height == viewport.Height) &&
+                Math.Abs(fit.Right + fit.Left - viewport.Width) <= 1 &&
+                Math.Abs(fit.Bottom + fit.Top - viewport.Height) <= 1 &&
+                Math.Abs(fit.Width * source.Height - fit.Height * source.Width) <= Math.Max(source.Width, source.Height) &&
+                ViewerSurface.Map(fit, fit.Location, false, out position) && position == Point.Empty &&
+                ViewerSurface.Map(fit, new Point(fit.Right - 1, fit.Bottom - 1), false, out position) &&
+                position == new Point(65535, 65535), "aspect, centering and mapped edges " + source + " to " + viewport);
+        }
     }
 
     [DllImport("user32.dll")]
@@ -214,6 +231,15 @@ internal static class ViewerTests
         using (var next = service.Acquire())
         {
             Check(starts == 2 && next.Key == "key2", "restart gets a fresh credential");
+            stopped.Reset();
+            Check(next.Active && service.ServiceEnded() && !next.Active, "a helper failure invalidates all terminal leases");
+            using (var fresh = service.Acquire())
+            {
+                next.Dispose();
+                Check(starts == 3 && fresh.Key == "key3" && fresh.Active && !stopped.Wait(100),
+                    "a late close from a crashed helper cannot stop its replacement");
+            }
+            Check(stopped.Wait(2500), "replacement closes normally");
             service.Close();
             Reject<IOException>(() => service.Acquire(), "cannot reuse a closed desktop");
         }
@@ -227,6 +253,27 @@ internal static class ViewerTests
         Check(started.Wait(2500), "clipboard sends its own request");
         clip.Close();
         Check(waiting.Wait(2500) && waiting.Result, "disconnect cancels a pending clipboard request");
+
+        started.Reset();
+        clip = new DesktopAttachment(true, tag => { if (tag == DesktopProtocol.StartClipboard) started.Set(); });
+        var loading = Task.Run(() => {
+            try { clip.Acquire(); return false; }
+            catch (IOException) { return true; }
+        });
+        Check(started.Wait(2500), "clipboard request started before handoff");
+        clip.SetControl(false);
+        Check(loading.Wait(2500) && loading.Result, "handoff cancels pending grants");
+        Reject<IOException>(() => clip.Acquire(), "watcher cannot obtain a clipboard key");
+        clip.SetControl(true);
+        Reject<IOException>(() => clip.Acquire(), "a late grant cannot satisfy the next request");
+        clip.Ready("stale");
+        started.Reset();
+        var resume = Task.Run(() => clip.Acquire());
+        Check(started.Wait(2500) && clip.ShouldStart(), "control recovery issues a fresh request");
+        clip.Ready("fresh");
+        using (var lease = resume.Result)
+            Check(lease.Key == "fresh", "a revoked grant is never reused");
+        clip.Close();
     }
 
     private static void TestWorkspace()
@@ -253,14 +300,37 @@ internal static class ViewerTests
         }
     }
 
+    private sealed class FrameFixture : AcrylicWindow
+    {
+        public Control FindCaption(string name)
+        {
+            foreach (Control button in Controls)
+                if (button is Button && button.AccessibleName == name) return button;
+            throw new Exception("Missing caption button " + name);
+        }
+
+        public void ClickCaption(string name)
+        {
+            // A transparent fixture cannot receive a real mouse-up hit test.
+            // Reproduce the capture WinForms still holds when it raises Click.
+            Control button = FindCaption(name);
+            button.Capture = true;
+            Check(button.Capture, "caption button captures the press");
+            InvokeOnClick(button, EventArgs.Empty);
+            Application.DoEvents();
+        }
+    }
+
     private static void TestWindowFrame()
     {
         if (SystemInformation.HighContrast) return; // Use system-native chrome for high contrast.
-        using (var form = new AcrylicWindow { ShowInTaskbar = false, Opacity = 0, ClientSize = new Size(540, 340) })
+        using (var form = new FrameFixture { ShowInTaskbar = false, Opacity = 0, ClientSize = new Size(540, 340) })
         {
-            var body = new Panel { Dock = DockStyle.Fill };
+            var body = new ViewerSurface(delegate { }, delegate { }) { Dock = DockStyle.Fill };
             form.Controls.Add(body);
             form.Show();
+            body.ShowFrame(new Bitmap(640, 360));
+            body.Focus();
             Application.DoEvents();
             Check(body.Top == form.Padding.Top && body.Top >= 30 && body.Left > 0, "frame outside docked content");
             int w = form.ClientSize.Width, h = form.ClientSize.Height;
@@ -279,9 +349,15 @@ internal static class ViewerTests
             SendMessage(form.Handle, 0xa3, (IntPtr)2, IntPtr.Zero);
             Application.DoEvents();
             Check(form.WindowState == FormWindowState.Normal && form.ClientSize == new Size(w,h), "restore keeps original size");
-            SendMessage(form.Handle, 0x112, (IntPtr)0xf020, IntPtr.Zero);
-            Application.DoEvents();
-            Check(form.WindowState == FormWindowState.Minimized, "minimize through native system command");
+            form.ClickCaption("最大化");
+            Check(form.WindowState == FormWindowState.Maximized && body.Focused, "maximize while viewing the desktop");
+            var corner = new Point(form.ClientSize.Width - 1, 0);
+            Check(form.FindCaption("关闭").Bounds.Contains(corner) && form.FrameHit(corner) == 1,
+                "maximized close reaches the screen corner");
+            form.ClickCaption("还原");
+            Check(form.WindowState == FormWindowState.Normal && form.ClientSize == new Size(w,h), "caption restores viewer size");
+            form.ClickCaption("最小化");
+            Check(form.WindowState == FormWindowState.Minimized, "minimize through caption button");
             SendMessage(form.Handle, 0x112, (IntPtr)0xf120, IntPtr.Zero);
             Application.DoEvents();
             Check(form.WindowState == FormWindowState.Normal && form.ClientSize == new Size(w,h),
@@ -292,9 +368,12 @@ internal static class ViewerTests
                 {
                     Check(button.Bottom <= body.Top && button.Right <= form.ClientSize.Width &&
                         !String.IsNullOrEmpty(button.AccessibleName), "caption button bounds and accessibility");
+                    Check(form.FrameHit(Center(button.Bounds)) == 1, "caption buttons excluded from drag area");
                     count++;
                 }
             Check(count == 3, "all window controls available");
+            form.ClickCaption("关闭");
+            Check(form.IsDisposed && body.IsDisposed, "caption close disposes the viewer");
         }
         using (var dialog = new TerminalPairingDialog("192.168.1.10", true, _ => true)
             { ShowInTaskbar = false, Opacity = 0 })
@@ -424,6 +503,12 @@ internal static class ViewerTests
 
     private static void TestRemotePointer()
     {
+        var prior = new DesktopFrame(120, 120, new byte[] { 1, 2, 3 });
+        Check(DesktopViewer.SameImage(prior, new DesktopFrame(120, 120, new byte[] { 1, 2, 3 })) &&
+            !DesktopViewer.SameImage(prior, new DesktopFrame(120, 120, new byte[] { 1, 2, 4 })) &&
+            !DesktopViewer.SameImage(prior, new DesktopFrame(120, 120, new byte[] { 1, 2 })) &&
+            !DesktopViewer.SameImage(prior, new DesktopFrame(120, 121, prior.Jpeg)),
+            "skip only byte-identical keepalives with unchanged geometry");
         using (var surface = new ViewerSurface(delegate { }))
         {
             surface.ClientSize = new Size(240, 120);
@@ -455,11 +540,20 @@ internal static class ViewerTests
                 Check(painted.GetPixel(89, 22).R == 20 && painted.GetPixel(60, 0).R == 235 &&
                     painted.GetPixel(59, 0) == painted.GetPixel(58, 0), "no trail or drawing in the margin");
             }
+            var paints = typeof(ViewerSurface).GetField("paintedFrames",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            Check((int)paints.GetValue(surface) == 1, "pointer-only repaint does not inflate desktop FPS");
             var next = new Bitmap(120, 120);
             using (var g = Graphics.FromImage(next)) g.Clear(Color.White);
-            surface.ShowFrame(next);
+            using (var retired = surface.ExchangeFrame(next))
+            {
+                Check(retired == desktop && retired.GetPixel(0, 0).R == 20,
+                    "retire only the old bitmap for reuse by the decoder");
+                retired.SetPixel(0, 0, Color.Black);
+            }
             using (Bitmap painted = PaintClient(surface))
                 Check(painted.GetPixel(60, 0).R == 0, "stationary XOR pointer follows background changes");
+            Check((int)paints.GetValue(surface) == 2, "a new desktop image contributes one painted frame");
             surface.ShowPointer(new DesktopPointer(0, 0, 120, 120, null));
             using (Bitmap painted = PaintClient(surface))
                 Check(painted.GetPixel(60, 0).R == 255, "hide restores the pointer background");
@@ -531,6 +625,24 @@ internal static class ViewerTests
         return true;
     }
 
+    private static void CheckToolContrast(Bitmap canvas, Rectangle button)
+    {
+        // The chevron occupies the middle of the first square, with or without a label.
+        // Exclude the translucent rim so it cannot be mistaken for a bright glyph.
+        int inset = button.Height / 4, side = button.Height - 2 * inset;
+        int low = 255, high = 0, darkPixels = 0;
+        for (int y = 0; y < side; y++)
+        for (int x = 0; x < side; x++)
+        {
+            int value = canvas.GetPixel(button.Left + inset + x, button.Top + inset + y).G;
+            low = Math.Min(low, value);
+            high = Math.Max(high, value);
+            if (value < 128) darkPixels++;
+        }
+        Check((darkPixels > side * side / 2) == Thixis.Dark && high - low >= 125,
+            "toolbar keeps the themed background and a contrasting glyph");
+    }
+
     private static void TestGlass()
     {
         Check(GlassLens.Distance(0, 0, 90, 42) > 0 && GlassLens.Distance(45, 21, 90, 42) == -21 &&
@@ -594,20 +706,32 @@ internal static class ViewerTests
                 Check(canvas.GetPixel(file.X, file.Y).ToArgb() == Color.Fuchsia.ToArgb(),
                     "pointer damage outside the toolbar skips its glass effects");
                 tools.Paint(g, image);
-                var sample = new Point(file.X, files.Top + 6);
+                // Sample the thinner rim at the same relative inset across DPIs.
+                var sample = new Point(file.X, files.Top + files.Height / 14);
                 var lake = canvas.GetPixel(sample.X, sample.Y);
-                Check(lake.B - lake.R > 64 && canvas.GetPixel(away.X, away.Y).ToArgb() == Color.Fuchsia.ToArgb(),
+                Check(canvas.GetPixel(away.X, away.Y).ToArgb() == Color.Fuchsia.ToArgb(),
+                    "the toolbar leaves the rest of the desktop alone");
+                Check(SystemInformation.HighContrast || lake.B - lake.R > 64,
                     "the glass lets at least half the navy background contrast through near the edge");
                 using (var red = Graphics.FromImage(image)) red.Clear(Color.Maroon);
                 tools.Paint(g, image);
                 var rose = canvas.GetPixel(sample.X, sample.Y);
-                Check(rose.R > lake.R && rose.B < lake.B && image.GetPixel(10, 10).R == 128,
-                    "optics follow live frame changes without altering remote pixels");
-                using (var neutral = Graphics.FromImage(image)) neutral.Clear(Color.Gray);
-                g.Clear(Color.Gray);
-                tools.Paint(g, image);
-                Check(IsGrayscale(canvas, files), "ordinary tools add no color to a gray desktop");
-                Check(!IsGrayscale(canvas, tools.BoundsOf(GlassAction.Disconnect)), "disconnect stays distinct");
+                Check(image.GetPixel(10, 10).R == 128, "optics do not alter remote pixels");
+                if (SystemInformation.HighContrast)
+                    Check(rose == lake, "high contrast uses an opaque system button");
+                else
+                {
+                    Check(rose.R > lake.R && rose.B < lake.B, "optics follow live frame changes");
+                    foreach (Color background in new[] { Color.White, Color.Black, Color.Gray })
+                    {
+                        using (var neutral = Graphics.FromImage(image)) neutral.Clear(background);
+                        g.Clear(background);
+                        tools.Paint(g, image);
+                        CheckToolContrast(canvas, tools.BoundsOf(GlassAction.Fold));
+                    }
+                    Check(IsGrayscale(canvas, files), "ordinary tools add no color to a gray desktop");
+                    Check(!IsGrayscale(canvas, tools.BoundsOf(GlassAction.Disconnect)), "disconnect stays distinct");
+                }
             }
 
             sent.Clear();
@@ -882,6 +1006,78 @@ internal static class ViewerTests
         }
     }
 
+    private static void TestViewOnly()
+    {
+        var queue = new ViewerInputQueue();
+        queue.Approve(false);
+        queue.Enqueue(new DesktopInput(InputKind.Move, 90, 90));
+        Check(!queue.Reset() && queue.TryTake() == null, "no input before the first ownership update");
+        queue.Approve(true);
+        queue.Enqueue(new DesktopInput(InputKind.KeyDown, value: 65));
+        queue.EnqueueAgent(new[] { new DesktopInput(InputKind.ButtonUp, 1, 1, 1) }, () => { throw new Exception("stale click"); });
+        queue.Enqueue(new DesktopInput(InputKind.Viewport, 2560, 1440));
+        queue.Approve(false);
+        queue.Enqueue(new DesktopInput(InputKind.RequestPerformance, 34));
+        queue.Enqueue(new DesktopInput(InputKind.ButtonDown, 30, 50, 1));
+        Reject<InvalidOperationException>(() => queue.EnqueueAgent(new[] { new DesktopInput(InputKind.Move, 1, 2) }),
+            "view-only Agent input is rejected");
+        Expect(queue, InputKind.Viewport, 2560, 1440, 0);
+        Expect(queue, InputKind.RequestPerformance, 34, 0, 0);
+        Check(!queue.Reset() && queue.TryTake() == null, "held input dropped without dropping view options");
+        queue.Approve(true);
+        queue.Enqueue(new DesktopInput(InputKind.Move, 77, 88));
+        Expect(queue, InputKind.Move, 77, 88, 0);
+        queue.Stop();
+
+        var sent = new List<DesktopInput>();
+        using (var surface = new ViewerSurface(sent.Add, delegate { }))
+        {
+            surface.ClientSize = new Size(960, 540);
+            surface.CreateControl();
+            surface.ShowFrame(new Bitmap(960, 540));
+            surface.Tools.Update("test", true, true, false, false, true);
+            var point = Center(surface.FrameBounds);
+            Mouse(surface, 0x0201, point, 1);
+            Check(surface.Capture, "drag before handoff");
+            surface.Access = new DesktopAccess(false, 3, false);
+            Check(!surface.Capture && surface.LocalCursorAt(point) == surface.Cursor, "handoff releases local drag and shows cursor");
+            sent.Clear();
+            Mouse(surface, 0x0202, point, 0);
+            Mouse(surface, 0x0200, point, 0);
+            Mouse(surface, 0x0201, point, 1);
+            Mouse(surface, 0x0202, point, 0);
+            Check(sent.Count == 0 && !surface.Capture, "watcher click does not capture or control");
+            foreach (var tool in new[] { GlassAction.Files, GlassAction.Clipboard, GlassAction.Terminal, GlassAction.ResetInput })
+                Check(surface.Tools.BoundsOf(tool).IsEmpty, "watcher hides " + tool);
+            foreach (var tool in new[] { GlassAction.Disconnect, GlassAction.Pixels, GlassAction.Performance })
+                Check(!surface.Tools.BoundsOf(tool).IsEmpty, "watcher keeps " + tool);
+            surface.Access = new DesktopAccess(true, 1, false);
+            Mouse(surface, 0x0200, point, 0);
+            Check(sent.Count == 1 && sent[0].Kind == InputKind.Move &&
+                !surface.Tools.BoundsOf(GlassAction.Terminal).IsEmpty, "controller tools and pointer resume");
+            sent.Clear();
+            Mouse(surface, 0x0201, point, 1);
+            surface.Access = new DesktopAccess(false, 2, true);
+            surface.Access = new DesktopAccess(false, 3, true);
+            Check(surface.Capture && !surface.Access.ViewOnly && !surface.Access.CanManage &&
+                surface.Tools.Description(GlassAction.Status).Contains("同时操作时后加入者优先"),
+                "shared input remains live through lower priority and count updates");
+            foreach (var tool in new[] { GlassAction.Files, GlassAction.Clipboard, GlassAction.Terminal })
+                Check(surface.Tools.BoundsOf(tool).IsEmpty, "legacy host hides " + tool);
+            surface.Access = new DesktopAccess(false, 3, true, true);
+            Check(surface.Access.CanUseTerminal && !surface.Tools.BoundsOf(GlassAction.Terminal).IsEmpty &&
+                surface.Tools.BoundsOf(GlassAction.Files).IsEmpty && surface.Tools.BoundsOf(GlassAction.Clipboard).IsEmpty,
+                "per-desktop terminal stays available without borrowing clipboard or file permissions");
+            Check(!surface.Tools.BoundsOf(GlassAction.ResetInput).IsEmpty, "shared users can reset their own input");
+            Mouse(surface, 0x0202, point, 0);
+            Check(sent.Count == 2 && sent[0].Kind == InputKind.ButtonDown && sent[1].Kind == InputKind.ButtonUp,
+                "shared handoff preserved the input pair");
+            surface.Access = new DesktopAccess(true, 2, true);
+            Check(surface.Access.CanManage && !surface.Tools.BoundsOf(GlassAction.Files).IsEmpty &&
+                surface.Access.Label == "最高优先 2/4", "service access restored with highest priority");
+        }
+    }
+
     private static void TestInput()
     {
         ViewerInputQueue queue = new ViewerInputQueue();
@@ -974,6 +1170,78 @@ internal static class ViewerTests
         finally { queue.Stop(); }
     }
 
+    private static void TestDesktopPresence()
+    {
+        var queue = new ViewerInputQueue();
+        queue.EnablePresence();
+        queue.AgentObservation();
+        queue.Approve();
+        using (var wire = new MemoryStream())
+        {
+            queue.WriteNext(wire);
+            Check(wire.Length == 0, "no activity before consent");
+            queue.AgentObservation();
+            queue.AgentObservation();
+            queue.EnqueueAgent(new[] { new DesktopInput(InputKind.Move, 1, 2) });
+            queue.Enqueue(new DesktopInput(InputKind.Move, 3, 4));
+            queue.Enqueue(new DesktopInput(InputKind.Move, 5, 6));
+            for (int i = 0; i < 4; i++) queue.WriteNext(wire);
+            wire.Position = 0;
+            Check(DesktopProtocol.ReadTag(wire) == DesktopProtocol.AgentInput &&
+                DesktopProtocol.ReadInput(wire).X == 1 && DesktopProtocol.ReadInput(wire).X == 5 &&
+                DesktopProtocol.ReadTag(wire) == DesktopProtocol.AgentActivity && wire.Position == wire.Length,
+                "manual movement cannot overwrite agent movement or inherit its origin, observations coalesce");
+        }
+        queue.Stop();
+
+        var active = new DesktopPresence(15, 1, 4, 1);
+        var idle = new DesktopPresence(15, 0, 0, 1);
+        var both = new DesktopPresence(15, 3, 6, 0,
+            new[] { "192.168.200.221", "192.168.200.221", "192.168.1.32", "192.168.1.33" });
+        var style = new DesktopEdgeStyle(both);
+        Check(style.Colors.Length == 4 && style.Dotted == 12 && new HashSet<Color>(style.Colors).Count == 4,
+            "manual and agent on the same controller have independent sectors and distinct colors");
+        var full = new DesktopEdgeStyle(new DesktopPresence(15, 15, 15, 0));
+        Check(full.Dotted == 170 && new HashSet<Color>(full.Colors).Count == 8, "four controllers and four agents");
+        using (var header = new BrandHeader { Role = "被控端", Size = new Size(570, 88) })
+        {
+            header.Connected(both);
+            Check(header.AccessibleName.Contains("4 个控制端") && header.AccessibleName.Contains("192.168.200.221") &&
+                header.AccessibleName.Contains("手动 + Agent") && header.AccessibleName.Contains("Agent 作业中"),
+                "address, controller count and separate activity are available to screen readers");
+            using (var image = PaintClient(header))
+                Check(!IsGrayscale(image, new Rectangle(260, 20, 230, 48)), "header draws colored participants");
+            header.State("等待连接", Thixis.Muted);
+            Check(!header.AccessibleName.Contains("Agent"), "disconnect clears the member legend");
+        }
+        using (var surface = new ViewerSurface(delegate { }, delegate { }))
+        {
+            surface.ClientSize = new Size(900, 600);
+            surface.CreateControl();
+            var frame = new Bitmap(800, 400, PixelFormat.Format24bppRgb);
+            using (var g = Graphics.FromImage(frame)) g.Clear(Color.FromArgb(40, 40, 40));
+            surface.ShowFrame(frame);
+            surface.Tools.Update("共享操作", true, true, false, false, true);
+            surface.Presence = active;
+            CheckToolColumn(surface, 8);
+            Check(surface.Tools.Description(GlassAction.Status).Contains("3 号 · 橙色") &&
+                surface.Tools.Description(GlassAction.Status).Contains("Agent 作业中"), "glass legend announces agents");
+            var bounds = surface.FrameBounds;
+            using (var image = PaintClient(surface))
+            {
+                Check(!IsGrayscale(image, new Rectangle(200, bounds.Top, 200, 10)) &&
+                    IsGrayscale(image, new Rectangle(200, 0, 200, bounds.Top)) &&
+                    IsGrayscale(image, new Rectangle(200, 180, 200, 100)) &&
+                    frame.GetPixel(0, 0).R == 40, "indicators stay on the fitted edge and out of the decoded image");
+            }
+            surface.Presence = idle;
+            using (var image = PaintClient(surface))
+                Check(IsGrayscale(image, new Rectangle(200, bounds.Top, 200, 10)), "no edge for idle sessions");
+            surface.Presence = null;
+            Check(!surface.Tools.Description(GlassAction.Status).Contains("号"), "legend cleared on disconnect");
+        }
+    }
+
     [STAThread]
     private static void Main()
     {
@@ -997,8 +1265,10 @@ internal static class ViewerTests
         TestFileWindowActivation();
         TestReset();
         TestResetDuringTransfer();
+        TestViewOnly();
         TestInput();
         TestAgentActions();
+        TestDesktopPresence();
         Console.WriteLine("Passed {0} desktop viewer checks.", checks);
     }
 }

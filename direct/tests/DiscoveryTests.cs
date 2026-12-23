@@ -1,5 +1,6 @@
 using System;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text;
 using LanDesktop.Controller;
@@ -15,7 +16,7 @@ internal static class DiscoveryTests
         if (!condition) throw new Exception(description);
     }
 
-    private static void CheckSocketReply(DiscoveryMode mode)
+    private static void CheckSocketReply(DiscoveryMode mode, byte[] hint = null)
     {
         // Only these two local sockets participate. Use an ephemeral service port so a running Host can coexist.
         using (Socket host = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp))
@@ -26,22 +27,100 @@ internal static class DiscoveryTests
             host.Bind(new IPEndPoint(IPAddress.Any, 0));
             viewer.Bind(new IPEndPoint(IPAddress.Loopback, 0));
             IPEndPoint endpoint = new IPEndPoint(IPAddress.Loopback, ((IPEndPoint)host.LocalEndPoint).Port);
-            byte[] query = LanDiscovery.NewQuery(mode);
-            viewer.SendTo(query, endpoint);
+            byte[] query = LanDiscovery.NewQuery(mode, hint);
+            if (hint == null) viewer.SendTo(query, endpoint);
+            else
+            {
+                viewer.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.PacketInformation, true);
+                LanDiscovery.SendFrom(viewer, Ipv4.Read(IPAddress.Loopback), NetworkInterface.LoopbackInterfaceIndex,
+                    query, endpoint);
+            }
             byte[] buffer = new byte[LanDiscovery.PacketSize + 1];
             EndPoint source = new IPEndPoint(IPAddress.Any, 0);
             SocketFlags flags = SocketFlags.None;
             IPPacketInformation info;
             int size = host.ReceiveMessageFrom(buffer, 0, buffer.Length, ref flags, ref source, out info);
             Check(info.Interface > 0 && endpoint.Address.Equals(info.Address), "Winsock inbound destination and interface");
-            Check(source.Equals(viewer.LocalEndPoint) && LanDiscovery.IsQuery(buffer, size, mode), "received matching local query");
-            LanDiscovery.SendFrom(host, Ipv4.Read(info.Address), info.Interface, LanDiscovery.Reply(buffer, "Host"), (IPEndPoint)source);
-            size = viewer.ReceiveFrom(buffer, ref source);
+            Check(source.Equals(viewer.LocalEndPoint) && LanDiscovery.IsQuery(buffer, size, mode, hint), "received matching local query");
+            LanDiscovery.SendFrom(host, Ipv4.Read(info.Address), info.Interface, LanDiscovery.Reply(buffer, "Host", hint), (IPEndPoint)source);
+            if (hint == null) size = viewer.ReceiveFrom(buffer, ref source);
+            else
+            {
+                IPPacketInformation inbound;
+                size = viewer.ReceiveMessageFrom(buffer, 0, buffer.Length, ref flags, ref source, out inbound);
+                Check(inbound.Interface == info.Interface && inbound.Address.Equals(info.Address),
+                    "reconnect reply delivered to selected interface and address");
+            }
             Check(source.Equals(endpoint), "reply uses selected address and the original UDP service port");
-            DiscoveredHost found = LanDiscovery.ReadReply(buffer, size, query, ((IPEndPoint)source).Address);
+            DiscoveredHost found = LanDiscovery.ReadReply(buffer, size, query, ((IPEndPoint)source).Address, hint);
             Check(found.Name == "Host" && found.Address == "127.0.0.1" &&
                 found.WindowsAccounts == (mode == DiscoveryMode.IndependentDesktop), "received valid solicited response");
         }
+    }
+
+    private static void CheckReconnect()
+    {
+        const DiscoveryMode mode = DiscoveryMode.CurrentDesktop;
+        byte[] hint = new byte[32];
+        for (int i = 0; i < hint.Length; i++) hint[i] = (byte)(i + 1);
+        byte[] other = (byte[])hint.Clone();
+        other[31]++;
+        byte[] query = LanDiscovery.NewQuery(mode, hint);
+        byte[] next = LanDiscovery.NewQuery(mode, hint);
+        Check(query.Length == LanDiscovery.PacketSize && query[11] == (byte)'R' &&
+            LanDiscovery.IsQuery(query, query.Length, mode, hint), "targeted current desktop query");
+        Check(!LanDiscovery.IsQuery(query, query.Length) && !LanDiscovery.IsQuery(query, query.Length, mode, other) &&
+            !LanDiscovery.IsQuery(query, query.Length, DiscoveryMode.IndependentDesktop, hint), "ignore other shares and services");
+        Check(!LanDiscovery.IsQuery(query, query.Length - 1, mode, hint) &&
+            !LanDiscovery.IsQuery(query, query.Length + 1, mode, hint), "reject malformed targeted query lengths");
+        Check(BitConverter.ToString(query, 28, 32) != BitConverter.ToString(next, 28, 32) &&
+            !BitConverter.ToString(query).Contains(BitConverter.ToString(hint)), "fresh filter and no raw certificate hash");
+        foreach (int index in new[] { 0, 11, 12, 27, 28, 59, 60, query.Length - 1 })
+        {
+            byte[] altered = (byte[])query.Clone();
+            altered[index]++;
+            Check(!LanDiscovery.IsQuery(altered, altered.Length, mode, hint), "reject malformed filter or padding");
+        }
+        byte[] ordinary = LanDiscovery.NewQuery();
+        Array.Copy(query, 12, ordinary, 12, 16);
+        byte[] original = LanDiscovery.Reply(ordinary, "WORKSTATION", hint);
+        Check(LanDiscovery.IsQuery(ordinary, ordinary.Length, mode, hint) &&
+            ReadName(original, original.Length, ordinary) == "WORKSTATION", "ordinary discovery remains compatible");
+        Check(LanDiscovery.ReadReply(original, original.Length, query, IPAddress.Loopback, hint) == null,
+            "ordinary response cannot satisfy targeted search");
+
+        byte[] response = LanDiscovery.Reply(query, "美术室-PC", hint);
+        IPAddress address = IPAddress.Parse("192.168.2.145");
+        DiscoveredHost host = LanDiscovery.ReadReply(response, response.Length, query, address, hint);
+        Check(host != null && host.Name == "美术室-PC" && host.Address == address.ToString() && !host.WindowsAccounts,
+            "targeted response uses the source address");
+        Check(ReadName(response, response.Length, ordinary) == null &&
+            LanDiscovery.ReadReply(response, response.Length, query, address, null) == null &&
+            LanDiscovery.ReadReply(response, response.Length, query, address, other) == null &&
+            LanDiscovery.ReadReply(response, response.Length, next, address, hint) == null,
+            "reject cross-mode, stale or wrong-share response");
+        bool reject = true;
+        for (int i = 0; i < response.Length; i++)
+        {
+            reject &= LanDiscovery.ReadReply(response, i, query, address, hint) == null;
+            response[i] ^= 1;
+            reject &= LanDiscovery.ReadReply(response, response.Length, query, address, hint) == null;
+            response[i] ^= 1;
+        }
+        Check(reject, "reject truncated or modified response");
+        byte[] fallback = LanDiscovery.Reply(query, new string('x', 69), hint);
+        Check(fallback.Length <= query.Length &&
+            LanDiscovery.ReadReply(fallback, fallback.Length, query, address, hint).Name == "Windows 设备",
+            "no response amplification even with long names and filter");
+
+        uint local = Ipv4.Read(IPAddress.Parse("192.168.2.55"));
+        LanSubnet selected = LanSubnet.Create(local, 0xffffff00, 5);
+        Check(LanDiscovery.SameBinding(selected, LanSubnet.Create(local, selected.Mask, 5)) &&
+            !LanDiscovery.SameBinding(selected, LanSubnet.Create(local, selected.Mask, 6)) &&
+            !LanDiscovery.SameBinding(selected, LanSubnet.Create(local + 1, selected.Mask, 5)) &&
+            !LanDiscovery.SameBinding(selected, LanSubnet.Create(local, 0xffffff80, 5)),
+            "reconnect only uses the selected interface, source address and mask");
+        CheckSocketReply(mode, hint);
     }
 
     private static string ReadName(byte[] packet, int length, byte[] query)
@@ -133,6 +212,7 @@ internal static class DiscoveryTests
             Check(!LanDiscovery.IsLocalQuery(subnet, 5, broadcast, peer), "peer outside usable host range");
         }
         CheckIndependent();
+        CheckReconnect();
         CheckSocketReply(DiscoveryMode.CurrentDesktop);
         CheckSocketReply(DiscoveryMode.IndependentDesktop);
         Console.WriteLine("Passed {0} LAN discovery checks.", count);

@@ -231,6 +231,8 @@ namespace LanDesktop.Direct
     {
         public string Role;
         private Color tone = Thixis.Accent;
+        private DesktopPresence presence;
+        private ToolTip members;
         public BrandHeader()
         {
             SetStyle(ControlStyles.SupportsTransparentBackColor | ControlStyles.ResizeRedraw, true);
@@ -242,12 +244,33 @@ namespace LanDesktop.Direct
         }
         public void State(string caption, Color color)
         {
-            if (caption == Text && tone == color) return;
+            if (presence == null && caption == Text && tone == color) return;
+            presence = null;
+            if (members != null) members.RemoveAll();
             Text = caption;
             tone = color;
             AccessibleName = "Thixis " + Role + "，" + caption;
             Invalidate();
         }
+
+        public void Connected(DesktopPresence state)
+        {
+            if (presence == state) return;
+            presence = state;
+            Text = DesktopEdgeStyle.Count(state.Connected) + " 个控制端";
+            string description = DesktopEdgeStyle.Describe(state);
+            AccessibleName = "Thixis " + Role + "，" + Text + "，" + description;
+            if (members == null) members = new ToolTip { InitialDelay = 250, AutoPopDelay = 12000 };
+            members.SetToolTip(this, description);
+            Invalidate();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && members != null) members.Dispose();
+            base.Dispose(disposing);
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
@@ -269,6 +292,20 @@ namespace LanDesktop.Direct
                 g.DrawLine(pen, x, cy - 10 * s, x, cy + 10 * s);
                 x += (int)(17 * s);
                 int roleWidth = TextRenderer.MeasureText(g, Role, role, Size.Empty, flags).Width;
+                if (presence != null)
+                {
+                    int columns = Math.Min(2, DesktopEdgeStyle.Count(presence.Connected));
+                    int titleWidth = Math.Max(w, roleWidth);
+                    float column = Math.Min(166 * s, (Width - x - titleWidth - 14 * s) / columns);
+                    left = Width - column * columns;
+                    var line = new Rectangle(x, (int)(cy - 21 * s), titleWidth + 3, (int)(21 * s));
+                    TextRenderer.DrawText(g, Role, role, line, Thixis.Ink, flags);
+                    line.Offset(0, line.Height);
+                    TextRenderer.DrawText(g, Text, Font, line, Thixis.Muted, flags);
+                    Thixis.DotMatrix(g, x + titleWidth + 20 * s, left - 20 * s, cy, 5, s);
+                    DesktopEdgeStyle.DrawMembers(g, presence, left, cy, 22 * s, column);
+                    return;
+                }
                 int available = Math.Max(0, (int)(left - 14 * s) - x);
                 TextRenderer.DrawText(g, Role, role, new Rectangle(x, 0, available, Height),
                     Thixis.Muted, flags | TextFormatFlags.EndEllipsis);

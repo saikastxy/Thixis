@@ -36,7 +36,7 @@ namespace LanDesktop.Controller
         private readonly Font caption = new Font("Microsoft YaHei UI", 9.5f);
         private Item hovered, held;
         private MouseButtons heldButton;
-        private bool connected, files, offer, ended, onLeft, performance;
+        private bool connected, files, offer, ended, onLeft, performance, retrying;
         private string state = "正在连接被控端…";
         private float scale;
         internal bool Folded { get; private set; }
@@ -62,10 +62,11 @@ namespace LanDesktop.Controller
             };
         }
 
-        public void Update(string text, bool approved, bool hasFiles, bool pending, bool stopped, bool hasPerformance = false)
+        public void Update(string text, bool approved, bool hasFiles, bool pending, bool stopped,
+            bool hasPerformance = false, bool recovering = false)
         {
             if (connected == approved && files == hasFiles && offer == pending && ended == stopped &&
-                performance == hasPerformance)
+                performance == hasPerformance && retrying == recovering)
             {
                 if (text == state) return;
                 if (connected && !surface.FrameBounds.IsEmpty)
@@ -83,13 +84,18 @@ namespace LanDesktop.Controller
             files = hasFiles;
             offer = pending;
             ended = stopped;
-            if (ended) Folded = false;
+            retrying = recovering;
+            if (ended || retrying) Folded = false;
             Refit();
             surface.Invalidate();
         }
 
         private bool ShowButton(GlassAction action)
         {
+            if (retrying) return action == GlassAction.Disconnect;
+            if (surface.Access.ViewOnly && action == GlassAction.ResetInput) return false;
+            if (!surface.Access.CanUseTerminal && action == GlassAction.Terminal) return false;
+            if (!surface.Access.CanManage && (action == GlassAction.Files || action == GlassAction.Clipboard)) return false;
             if (!connected) return action == GlassAction.Disconnect || action == GlassAction.Clipboard;
             if (Folded) return action == GlassAction.Fold || action == GlassAction.ResetInput;
             if (action == GlassAction.Performance) return performance;
@@ -128,7 +134,10 @@ namespace LanDesktop.Controller
             {
                 int margin = (int)(12 * scale);
                 int heightInfo = Math.Min((int)(34 * dpi), view.Height / 4);
-                int w = Math.Min((int)(313 * dpi), view.Width - 2 * margin - width - gap);
+                // Leave room for role, viewer count, desktop FPS, resolution and MCP.
+                int members = surface.Presence == null ? 0 : DesktopEdgeStyle.Count(surface.Presence.Connected);
+                int preferred = members == 0 ? 352 : 404 + members * 25;
+                int w = Math.Min((int)(preferred * dpi), view.Width - 2 * margin - width - gap);
                 int top = view.Bottom - margin - heightInfo;
                 int left = view.Left + margin;
                 if (onLeft && top < y) left += width + gap;
@@ -161,7 +170,7 @@ namespace LanDesktop.Controller
                 case GlassAction.Files: return offer ? "待收" : "文件";
                 case GlassAction.Clipboard: return "剪贴板";
                 case GlassAction.ResetInput: return "重置键鼠";
-                case GlassAction.Disconnect: return ended ? "关闭" : "断开";
+                case GlassAction.Disconnect: return retrying ? "取消" : ended ? "关闭" : "断开";
                 default: return "";
             }
         }
@@ -176,10 +185,13 @@ namespace LanDesktop.Controller
                 case GlassAction.Files: return offer ? "文件传输 · 有文件待接收" : "文件传输";
                 case GlassAction.Clipboard: return "远程剪贴板";
                 case GlassAction.ResetInput: return "重置键鼠 · Ctrl + Shift + F12";
-                case GlassAction.Disconnect: return ended ? "关闭窗口" : "断开连接";
+                case GlassAction.Disconnect: return retrying ? "取消重连并关闭窗口" : ended ? "关闭窗口" : "断开连接";
                 case GlassAction.Fold: return (Folded ? "展开工具" : "收起工具") +
                     (onLeft ? " · 右键移到右侧" : " · 右键移到左侧");
-                case GlassAction.Status: return state + "\n点击收起工具";
+                case GlassAction.Status: return state +
+                    (surface.Presence == null ? "" : "\n" + DesktopEdgeStyle.Describe(surface.Presence)) +
+                    (surface.Access.Hint == null ? "" : "\n" + surface.Access.Hint) +
+                    "\n点击收起工具";
                 default: return "";
             }
         }
@@ -270,7 +282,7 @@ namespace LanDesktop.Controller
             if (action == GlassAction.ResetInput)
             {
                 // The shortcut must work even when the frame is stalled or the view is too small.
-                if (connected) invoke(action);
+                if (connected && !surface.Access.ViewOnly) invoke(action);
                 return;
             }
             if (action == GlassAction.None || BoundsOf(action).IsEmpty) return;
@@ -310,7 +322,7 @@ namespace LanDesktop.Controller
             BitmapData data = null;
             try
             {
-                if (frame != null)
+                if (frame != null && !surface.FrameBounds.IsEmpty && !SystemInformation.HighContrast)
                 {
                     PixelFormat format = Image.GetPixelFormatSize(frame.PixelFormat) == 32 ?
                         frame.PixelFormat : PixelFormat.Format24bppRgb;
@@ -333,45 +345,85 @@ namespace LanDesktop.Controller
             }
         }
 
-        private void DrawItems(Graphics g, BitmapData frame, Rectangle clip, int first)
+        private void DrawButton(Graphics g, Item item, BitmapData frame, Color wash)
         {
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-            for (int i = first; i < items.Length; i++)
+            Rectangle r = item.Bounds;
+            float hot = item.Hover.Value, down = item.Press.Value;
+            for (int k = 1; k <= 3; k++)
             {
-                Item item = items[i];
-                Rectangle r = item.Bounds;
-                if (r.IsEmpty || !clip.IntersectsWith(r)) continue;
+                RectangleF halo = RectangleF.Inflate(r, k * scale, k * scale);
+                halo.Offset(0, (1 + hot - down) * scale);
+                Art.Tile(g, halo, halo.Height / 2, Color.FromArgb(12 - k * 3, Color.Black), Color.Transparent, 0);
+            }
+            if (frame == null)
+                Art.Tile(g, r, r.Height / 2f, wash, Thixis.Line, scale);
+            else
+            {
                 if (item.Lens == null || item.Lens.Size != r.Size)
                 {
                     if (item.Lens != null) item.Lens.Dispose();
                     item.Lens = new GlassLens(r.Size);
                 }
+                item.Lens.Draw(g, frame, surface.FrameBounds, r, wash, hot, down);
+            }
+            Color rim = Color.FromArgb((int)((Thixis.Dark ? 68 : 145) + 80 * hot), Color.White);
+            Art.Tile(g, RectangleF.Inflate(r, -.5f * scale, -.5f * scale), r.Height / 2f,
+                Color.Transparent, rim, scale);
+        }
+
+        private void DrawItems(Graphics g, BitmapData frame, Rectangle clip, int first)
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            bool dark = Thixis.Dark, contrast = SystemInformation.HighContrast;
+            Color normalInk = Art.Gray(dark ? 250 : 16);
+            Color disconnectInk = dark ? Color.FromArgb(255, 184, 188) : Color.FromArgb(136, 18, 32);
+            Color disconnectWash = dark ? Color.FromArgb(55, 24, 29) : Color.FromArgb(255, 240, 241);
+            for (int i = first; i < items.Length; i++)
+            {
+                Item item = items[i];
+                Rectangle r = item.Bounds;
+                if (r.IsEmpty || !clip.IntersectsWith(r)) continue;
                 float hot = item.Hover.Value, down = item.Press.Value;
                 bool danger = item.Action == GlassAction.Disconnect;
-                Color wash = danger ? Color.FromArgb(255, 242, 241) : Art.Gray(250);
-                for (int k = 1; k <= 3; k++)
+                Color ink = danger ? disconnectInk : normalInk;
+                if (contrast)
                 {
-                    RectangleF halo = RectangleF.Inflate(r, k * scale, k * scale);
-                    halo.Offset(0, (1 + hot) * scale);
-                    Art.Tile(g, halo, halo.Height / 2, Color.FromArgb(9 - k * 2, Color.Black), Color.Transparent, 0);
+                    bool selected = hot > 0 || down > 0;
+                    ink = selected ? SystemColors.HighlightText : SystemColors.WindowText;
+                    Art.Tile(g, RectangleF.Inflate(r, -scale, -scale), r.Height / 2f,
+                        selected ? SystemColors.Highlight : SystemColors.Window, ink, scale);
                 }
-                item.Lens.Draw(g, frame, surface.FrameBounds, r, wash, hot, down);
-                Art.Tile(g, RectangleF.Inflate(r, -.6f, -.6f), r.Height / 2f, Color.Transparent,
-                    Color.FromArgb((int)(115 + 96 * hot), Color.White), 1.15f * scale);
-                Color ink = Art.Gray(16);
+                else
+                {
+                    Color wash = danger ? disconnectWash : Thixis.Card;
+                    DrawButton(g, item, frame, Art.Mix(wash, normalInk, .07f * hot + .06f * down));
+                }
                 if (item.Action == GlassAction.Status)
                 {
                     Rectangle line = Rectangle.Inflate(r, -(int)(13 * scale), 0);
-                    DrawText(g, state, line, ink, true);
+                    if (surface.Presence != null)
+                    {
+                        int count = DesktopEdgeStyle.Count(surface.Presence.Connected);
+                        float diameter = Math.Min(16 * scale, Math.Min(line.Height / 2f, line.Width / (count * 1.5f + 3)));
+                        if (diameter >= 10)
+                        {
+                            DesktopEdgeStyle.DrawMembers(g, surface.Presence, line.Left, line.Top + line.Height / 2f, diameter);
+                            int used = (int)(count * diameter * 1.5f + 4 * scale);
+                            line.X += used;
+                            line.Width -= used;
+                        }
+                    }
+                    DrawText(g, state, line, ink, surface.Presence == null);
                     continue;
                 }
-                float size = (21 + hot * 2 - down * 4) * scale;
-                float cx = r.X + (r.Width == r.Height ? r.Width * .5f : 23 * scale);
+                bool compact = r.Width == r.Height;
+                float size = compact ? Math.Min(22 * surface.DeviceDpi / 96f, r.Height * .65f) : 20 * scale;
+                size *= 1 + .05f * hot - .10f * down;
+                float cx = r.X + (compact ? r.Width * .5f : 22 * scale);
                 float cy = r.Y + r.Height / 2f;
-                Art.Icon(g, Symbol(item.Action), cx - size / 2, cy - size / 2, size,
-                    danger ? Color.FromArgb(105, 8, 23) : ink);
-                if (r.Width != r.Height)
+                Art.Icon(g, Symbol(item.Action), cx - size / 2, cy - size / 2, size, ink);
+                if (!compact)
                 {
                     var line = Rectangle.FromLTRB(r.X + (int)(37 * scale), r.Y, r.Right - (int)(7 * scale), r.Bottom);
                     DrawText(g, Label(item.Action), line, ink, false);
@@ -380,7 +432,7 @@ namespace LanDesktop.Controller
                 {
                     float d = 11 * scale;
                     Art.Tile(g, new RectangleF(r.Right - 1.4f * d, r.Y, d, d), d / 2,
-                        Art.LightTeal, Color.White, 1.6f * scale);
+                        contrast ? ink : Thixis.Teal, contrast ? SystemColors.Window : Thixis.Canvas, 1.6f * scale);
                 }
             }
         }

@@ -8,18 +8,16 @@ using System.Windows.Forms;
 
 namespace LanDesktop.Direct
 {
-    // This helper belongs to one authenticated desktop. Closing its inherited
-    // stdin ends the listener and any current terminal session.
-    internal sealed class AttachedService : IDisposable
+    // Unlike terminals, the clipboard stays with the highest-priority desktop.
+    internal sealed class AttachedClipboard : IDisposable
     {
         private readonly Process helper;
         private readonly Action stopped;
-
-        public AttachedService(string local, string peer, string key, bool clipboard, Action stopped)
+        public AttachedClipboard(string local, string peer, string key, Action stopped)
         {
             this.stopped = stopped;
             helper = Process.Start(new ProcessStartInfo(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "LanTerminal.exe"),
-                (clipboard ? "clipboard-host-attached " : "host-attached ") + local + " " + peer) {
+                "clipboard-host-attached " + local + " " + peer) {
                 UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
                 RedirectStandardOutput = true, RedirectStandardError = true,
                 StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
@@ -29,8 +27,8 @@ namespace LanDesktop.Direct
                 TerminalPairingDialog.WriteCode(helper, key);
                 Task<string> ready = helper.StandardOutput.ReadLineAsync();
                 if (!ready.Wait(5000) || ready.Result == null ||
-                    !ready.Result.StartsWith(clipboard ? "等待剪贴板连接：" : "终端已开启", StringComparison.Ordinal))
-                    throw new IOException(clipboard ? "无法启动剪贴板，请检查 TCP 45835。" : "内置终端未能启动，请检查 TCP 45834。");
+                    !ready.Result.StartsWith("等待剪贴板连接：", StringComparison.Ordinal))
+                    throw new IOException("无法启动剪贴板，请检查 TCP 45835。");
                 helper.BeginErrorReadLine();
                 // Drain subsequent status lines without retaining session history.
                 Task.Run(async delegate {
@@ -46,8 +44,14 @@ namespace LanDesktop.Direct
         {
             try
             {
-                helper.StandardInput.Close();
-                if (!helper.WaitForExit(2000)) helper.Kill();
+                try { helper.StandardInput.Close(); }
+                catch (IOException) { }
+                if (!helper.WaitForExit(2000))
+                {
+                    helper.Kill();
+                    // Kill is asynchronous. Do not race the next listener's bind.
+                    helper.WaitForExit(2000);
+                }
             }
             catch (IOException) { }
             catch (InvalidOperationException) { }

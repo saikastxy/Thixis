@@ -29,13 +29,14 @@ internal static class FileTransferTests
         public readonly FileTransfer A, B;
         private volatile Exception writeError;
 
-        public Pair(string agentRoot = null, bool trusted = false)
+        public Pair(string agentRoot = null, bool trusted = false, Func<bool> canStartTransfer = null)
         {
             wireA = new ProtocolTests.TestPipe(toA, toB);
             wireB = new ProtocolTests.TestPipe(toB, toA);
             A = new FileTransfer(wireA, new object(), ex => writeError = ex, agentClient: agentRoot != null,
                 agentV2: trusted, trustedController: trusted);
-            B = new FileTransfer(wireB, new object(), ex => writeError = ex, agentRoot: agentRoot, trustedController: trusted);
+            B = new FileTransfer(wireB, new object(), ex => writeError = ex, agentRoot: agentRoot,
+                trustedController: trusted, canStartTransfer: canStartTransfer);
         }
 
         public void ReadA() { A.ReadPacket(DesktopProtocol.ReadTag(wireA)); }
@@ -361,6 +362,32 @@ internal static class FileTransferTests
         }
     }
 
+    private static void Handoff(string dir, string source)
+    {
+        bool controlling = false;
+        string path = Path.Combine(dir, "handoff.bin");
+        File.WriteAllText(path, "keep");
+        using (var p = new Pair(dir, true, () => controlling))
+        {
+            p.A.Send(source);
+            p.Until(() => p.A.CanSend);
+            Check(p.B.IncomingOffer == null && p.A.SendStatus.Contains("拒收"), "watcher cannot offer a file");
+            ExpectFailure(() => p.B.Send(source), "host cannot accidentally send to former controller");
+            Guid denied = p.A.StartAgentFile(false, Path.Combine(dir, "copy.bin"), "handoff.bin", "");
+            p.ReadB(); p.ReadA();
+            ExpectFailure(() => p.A.AgentStatus(denied, 0), "watcher cannot download a file");
+            controlling = true;
+            Guid replace = p.A.StartAgentFile(true, source, "handoff.bin", "new version");
+            p.ReadB(); p.ReadA();
+            Check(p.A.PendingOverwrite != null, "control recovery permits a new upload");
+            controlling = false;
+            p.A.ResolveOverwrite(p.A.PendingOverwrite, true);
+            p.ReadB(); p.ReadA();
+            ExpectFailure(() => p.A.AgentStatus(replace, 0), "stale overwrite confirmation accepted");
+            Check(File.ReadAllText(path) == "keep", "lost control before upload confirmation");
+        }
+    }
+
     private static void RejectBadPackets()
     {
         foreach (string name in new[] { "../a", @"C:\a", "NUL.txt", "a:stream", "a\u202eb", "name. " })
@@ -398,6 +425,7 @@ internal static class FileTransferTests
             Interrupted(dir, source);
             TrustedExchange(dir, source, data);
             AgentExchange(dir, source, data);
+            Handoff(dir, source);
             RejectBadPackets();
             Console.WriteLine("Passed {0} file transfer checks.", checks);
         }

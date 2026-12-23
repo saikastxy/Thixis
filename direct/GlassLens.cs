@@ -41,7 +41,7 @@ namespace LanDesktop.Controller
             output = new int[map.Length];
             offsets = new int[width];
 
-            double bevel = Math.Min(width, height) * .27;
+            double bevel = Math.Min(width, height) * .16;
             for (int y = 0; y < height; y++)
             for (int x = 0; x < width; x++)
             {
@@ -55,9 +55,10 @@ namespace LanDesktop.Controller
                 double bend = bevel * .69 * edge * edge;
                 double light = -nx * .48 - ny * .86;
                 double rim = Math.Max(0, 1 - Math.Abs(d + 1) / 1.6);
-                double highlight = rim * (.50 + .46 * light) + edge * edge * .20 * Math.Abs(light);
-                // Let more of the refracted desktop through while keeping the rim bright.
-                double tint = .52 - .24 * edge + highlight + .04 * (.5 - py / height);
+                double highlight = rim * (.18 + .16 * light);
+                // Keep the refracted edge translucent, but shield glyphs and labels
+                // from the opposite extreme (a white desktop under dark glass or vice versa).
+                double tint = .39 + .38 * (1 - edge) * (1 - edge) + highlight + .02 * (.5 - py / height);
                 double shade = Math.Max(0, -light) * edge * .10 + Math.Max(0, d + 1) * .09;
                 map[y * width + x] = new Sample {
                     Index = SampleIndex(x - nx * bend, y - ny * bend),
@@ -92,11 +93,6 @@ namespace LanDesktop.Controller
         // Read only the spans under this lens, respecting native stride and format.
         private void ReadPatch(BitmapData frame, Rectangle display, Rectangle box)
         {
-            if (frame == null || display.IsEmpty)
-            {
-                for (int i = 0; i < source.Length; i++) source[i] = 0xd8d8d8;
-                return;
-            }
             double sx = (double)frame.Width / display.Width, sy = (double)frame.Height / display.Height;
             int bpp = Image.GetPixelFormatSize(frame.PixelFormat) / 8;
             int first = 0;

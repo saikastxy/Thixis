@@ -58,12 +58,15 @@ namespace LanDesktop.Direct
             catch { tls.Dispose(); throw; }
         }
 
-        public static SslStream OpenViewer(Stream stream, string code)
+        public static SslStream OpenViewer(Stream stream, string code, Predicate<X509Certificate> expected = null)
         {
             Validate(code);
             // The self-signed TLS endpoint is provisional until its certificate is authenticated
             // by the SRP proof. No application data, password or reusable verifier is sent here.
-            SslStream tls = new SslStream(stream, false, (sender, cert, chain, errors) => cert != null);
+            // When reconnecting, reject an unrelated endpoint before attempting
+            // control-code authentication. Even a matching pin still requires SRP.
+            SslStream tls = new SslStream(stream, false, (sender, cert, chain, errors) =>
+                cert != null && (expected == null || expected(cert)));
             try
             {
                 tls.AuthenticateAsClient(Guid.NewGuid().ToString("N") + ".landesktop.invalid",

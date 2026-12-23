@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"regexp"
@@ -83,6 +84,53 @@ func TestWindowsPairedPowerShell(t *testing.T) {
 	if !ok || status.ExitStatus() != 17 || !strings.Contains(output.String(), "LAN-PAIRED") {
 		t.Fatalf("paired PowerShell exit=%v output=%q", err, output.String())
 	}
+}
+
+func TestWindowsSharedPowerShellHangup(t *testing.T) {
+	ctx, stop := context.WithCancel(context.Background())
+	var grants desktopGrants
+	address := testServiceListener(t, ctx, stop, terminalService{shared: &grants, log: io.Discard}, runPTY)
+	key := desktopTestKey(5)
+	if !grants.add(ctx, "shell", net.ParseIP("127.0.0.1"), []byte(key)) {
+		t.Fatal("grant creation failed")
+	}
+	client, err := testClient(t, address, key, attachedClientConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := client.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	output := &consoleTestChannel{updated: make(chan struct{}, 1)}
+	session.Stdout = output
+	input, err := session.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer input.Close()
+	if err := session.RequestPty("xterm", 24, 80, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.Shell(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(input, "Write-Output ('SHARED-' + 'READY')\r"); err != nil {
+		t.Fatal(err)
+	}
+	timeout := time.After(20 * time.Second)
+	for !strings.Contains(output.outputText(), "SHARED-READY") {
+		select {
+		case <-output.updated:
+		case <-timeout:
+			t.Fatalf("no shell output before revocation: %q", output.outputText())
+		}
+	}
+	if !grants.remove("shell") {
+		t.Fatal("grant disappeared")
+	}
+	checkHangup(t, session)
 }
 
 // Local in-memory SSH channel for exercising the real Windows console

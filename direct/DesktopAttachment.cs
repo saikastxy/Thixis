@@ -12,11 +12,22 @@ namespace LanDesktop.Direct
         internal sealed class Lease : IDisposable
         {
             private DesktopAttachment owner;
+            private readonly int generation;
             public string Key { get; private set; }
+            public bool Active
+            {
+                get
+                {
+                    var current = Volatile.Read(ref owner);
+                    if (current == null) return false;
+                    lock (current.gate) return !current.closed && generation == current.generation && owner != null;
+                }
+            }
 
             public Lease(DesktopAttachment attachment, string key)
             {
                 owner = attachment;
+                generation = attachment.generation;
                 Key = key;
             }
 
@@ -24,7 +35,7 @@ namespace LanDesktop.Direct
             {
                 var current = Interlocked.Exchange(ref owner, null);
                 Key = null;
-                if (current != null) Task.Run((Action)current.Release);
+                if (current != null) Task.Run(() => current.Release(generation));
             }
         }
 
@@ -34,8 +45,8 @@ namespace LanDesktop.Direct
         private readonly string unavailable;
         private TaskCompletionSource<string> pending;
         private string key;
-        private int users;
-        private bool closed;
+        private int users, generation;
+        private bool closed, viewOnly;
 
         public DesktopAttachment(bool clipboard, Action<byte> send)
         {
@@ -53,9 +64,11 @@ namespace LanDesktop.Direct
             lock (transition)
             {
                 var reply = new TaskCompletionSource<string>();
+                int requested;
                 lock (gate)
                 {
                     if (closed) throw new IOException("桌面连接已结束。");
+                    if (viewOnly) throw new IOException("仅最后加入的控制端可开启关联服务。");
                     if (key != null)
                     {
                         if (start == DesktopProtocol.StartClipboard) throw new IOException("剪贴板仍在使用或正在关闭，请稍后重试。");
@@ -63,6 +76,7 @@ namespace LanDesktop.Direct
                         return new Lease(this, key);
                     }
                     if (pending != null) throw new IOException("仍在等待被控端响应。");
+                    requested = generation;
                     pending = reply;
                 }
                 send(start);
@@ -76,11 +90,25 @@ namespace LanDesktop.Direct
                 lock (gate)
                 {
                     if (closed) throw new IOException("桌面连接已结束。");
+                    if (requested != generation) throw new IOException("桌面关联服务已停止，请重新连接。");
                     if (reply.Task.Result == null) throw new IOException(unavailable);
                     key = reply.Task.Result;
                     users = 1;
                     return new Lease(this, key);
                 }
+            }
+        }
+
+        // Called immediately before writing the start packet. A handoff may
+        // have cancelled the request while the socket was busy writing a file.
+        public bool ShouldStart()
+        {
+            lock (gate)
+            {
+                if (pending == null) return false;
+                if (!pending.Task.IsCompleted) return true;
+                pending = null;
+                return false;
             }
         }
 
@@ -95,13 +123,46 @@ namespace LanDesktop.Direct
             }
         }
 
-        private void Release()
+        // An old process may finish after the listener has been replaced.
+        private void Invalidate()
+        {
+            generation++;
+            key = null;
+            users = 0;
+        }
+
+        public bool ServiceEnded()
+        {
+            lock (gate)
+            {
+                // TLS orders a previous exit before the next Ready. Do not
+                // cancel a replacement still waiting for its own credential.
+                if (closed || viewOnly || pending != null) return false;
+                bool active = key != null;
+                Invalidate();
+                return active;
+            }
+        }
+
+        public void SetControl(bool canControl)
+        {
+            lock (gate)
+            {
+                viewOnly = !canControl;
+                if (canControl) return;
+                Invalidate();
+                // Keep the reply slot until the reader consumes any late Ready.
+                if (pending != null) pending.TrySetResult(null);
+            }
+        }
+
+        private void Release(int granted)
         {
             lock (transition)
             {
                 lock (gate)
                 {
-                    if (closed || --users != 0) return;
+                    if (closed || generation != granted || --users != 0) return;
                     key = null;
                 }
                 try { send(stop); }

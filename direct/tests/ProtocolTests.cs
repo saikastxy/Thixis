@@ -43,6 +43,29 @@ internal static class ProtocolTests
 
     private static void CheckPackets(byte[] jpeg)
     {
+        using (var wire = new MemoryStream())
+        {
+            var basis = new DesktopFrame(37, 29, jpeg);
+            byte[] overlap = { 0, 0, 64, 0, 0, 42, 0, 0, 23 };
+            Expect<InvalidDataException>(() => DesktopProtocol.ReadFrame(new MemoryStream(overlap),
+                DesktopProtocol.FrameDelta, basis), "overlapping JPEG delta ranges");
+            Expect<InvalidDataException>(() => DesktopProtocol.ReadFrame(new MemoryStream(overlap),
+                DesktopProtocol.FrameDelta), "no delta before a negotiated base frame");
+            byte[] large = { 0x80, 0, 1, 0, 0, 0, 0, 0, 0 };
+            Expect<InvalidDataException>(() => DesktopProtocol.ReadFrame(new MemoryStream(large),
+                DesktopProtocol.FrameDelta, basis), "oversized reconstructed frame");
+            byte[] pastBase = { 1, 0, 0, 1, 0, 0, 0, 0, 0 };
+            Expect<InvalidDataException>(() => DesktopProtocol.ReadFrame(new MemoryStream(pastBase),
+                DesktopProtocol.FrameDelta, basis), "delta exceeds base JPEG");
+            wire.Write(new byte[] { 0, 0, 4, 0, 0, 2, 0, 0, 1 }, 0, 9);
+            wire.Position = 0;
+            Expect<EndOfStreamException>(() => DesktopProtocol.ReadFrame(wire, DesktopProtocol.FrameDelta, basis),
+                "truncated delta body");
+            wire.WriteByte(0);
+            wire.Position = 0;
+            Expect<InvalidDataException>(() => DesktopProtocol.ReadFrame(wire, DesktopProtocol.FrameDelta, basis),
+                "validate the complete reconstructed JPEG");
+        }
         using (MemoryStream wire = new MemoryStream())
         {
             DesktopProtocol.WriteFrame(wire, 37, 29, jpeg);
@@ -105,6 +128,65 @@ internal static class ProtocolTests
         Expect<InvalidDataException>(() => DesktopProtocol.ReadInput(new MemoryStream(new byte[7])), "unknown input");
         Expect<EndOfStreamException>(() => DesktopProtocol.ReadInput(new MemoryStream(new byte[6])), "truncated input");
         Expect<InvalidDataException>(() => DesktopProtocol.ReadDecision(new MemoryStream(new byte[1])), "invalid decision");
+    }
+
+    private static void CheckControlStatus()
+    {
+        Check(DesktopProtocol.MaxViewers == 4, "four desktop slots");
+        bool owner;
+        int count;
+        using (var wire = new MemoryStream())
+        {
+            DesktopProtocol.WriteControlStatus(wire, false, 4);
+            DesktopProtocol.WriteControlStatus(wire, true, 1);
+            wire.Position = 0;
+            Check(DesktopProtocol.ReadTag(wire) == DesktopProtocol.ControlStatus, "control status tag");
+            DesktopProtocol.ReadControlStatus(wire, out owner, out count);
+            Check(!owner && count == 4 && DesktopProtocol.ReadTag(wire) == DesktopProtocol.ControlStatus,
+                "lower-priority viewer in a full room");
+            DesktopProtocol.ReadControlStatus(wire, out owner, out count);
+            Check(owner && count == 1 && wire.Position == wire.Length, "control restored");
+        }
+        foreach (int invalid in new[] { 0, 5, 257 })
+            Expect<InvalidDataException>(() => DesktopProtocol.WriteControlStatus(Stream.Null, true, invalid),
+                "invalid outgoing count");
+        foreach (var bytes in new[] { new byte[] { 2, 1 }, new byte[] { 0, 0 }, new byte[] { 1, 5 } })
+            Expect<InvalidDataException>(() => DesktopProtocol.ReadControlStatus(new MemoryStream(bytes), out owner, out count),
+                "invalid control status");
+        Expect<EndOfStreamException>(() => DesktopProtocol.ReadControlStatus(new MemoryStream(new byte[1]), out owner, out count),
+            "incomplete control status");
+    }
+
+    private static void CheckPresence()
+    {
+        using (var wire = new MemoryStream())
+        {
+            var snapshot = new DesktopPresence(11, 9, 10, 2, new[] { "host only", null, null, null });
+            DesktopProtocol.WritePresence(wire, snapshot);
+            Check(wire.Length == 5, "presence does not disclose network addresses");
+            DesktopProtocol.WriteInput(wire, new DesktopInput(InputKind.KeyDown, value: 65), true);
+            DesktopProtocol.WriteInput(wire, new DesktopInput(InputKind.Move, 15, 24));
+            wire.Position = 0;
+            Check(DesktopProtocol.ReadTag(wire) == DesktopProtocol.PresenceUpdate, "presence tag");
+            var state = DesktopProtocol.ReadPresence(wire);
+            Check(state.Connected == 11 && state.Manual == 9 && state.Agents == 10 && state.Active == 11 &&
+                state.Self == 2 && state.Addresses == null, "manual, agent and simultaneous activity with an empty slot");
+            Check(DesktopProtocol.ReadTag(wire) == DesktopProtocol.AgentInput &&
+                DesktopProtocol.ReadInput(wire).Value == 65 && DesktopProtocol.ReadInput(wire).X == 15 &&
+                wire.Position == wire.Length, "agent prefix applies to exactly one input");
+        }
+        foreach (var bytes in new[] {
+            new byte[] { 0, 0, 0, 0 }, new byte[] { 17, 0, 0, 1 }, new byte[] { 1, 2, 0, 1 },
+            new byte[] { 3, 1, 4, 1 }, new byte[] { 3, 0, 0, 3 }, new byte[] { 1, 0, 0, 2 },
+            new byte[] { 1, 0, 0, 0 } })
+        {
+            Expect<InvalidDataException>(() => DesktopProtocol.ReadPresence(new MemoryStream(bytes)), "invalid presence masks");
+            var invalid = new DesktopPresence(bytes[0], bytes[1], bytes[2], bytes[3]);
+            Expect<InvalidDataException>(() => DesktopProtocol.WritePresence(Stream.Null, invalid), "invalid outgoing masks");
+        }
+        Expect<EndOfStreamException>(() => DesktopProtocol.ReadPresence(new MemoryStream(new byte[3])), "truncated presence");
+        Expect<InvalidDataException>(() => DesktopProtocol.WriteInput(Stream.Null,
+            new DesktopInput(InputKind.Viewport, 12, 10), true), "agent prefix only for keyboard or pointer input");
     }
 
     private static DesktopPointer ReadPointer(Stream wire, DesktopPointer previous)
@@ -370,7 +452,12 @@ internal static class ProtocolTests
             string code = DesktopProtocol.PairingCode(certificate);
             Check(DesktopProtocol.SupportsFileTransfer(certificate), "new host advertises file transfers");
             Check(DesktopProtocol.SupportsPointer(certificate), "new host advertises independent pointer updates");
+            Check(DesktopProtocol.SupportsFrameDelta(certificate), "negotiated JPEG deltas");
             Check(DesktopProtocol.SupportsPerformance(certificate), "new host advertises performance samples");
+            Check(DesktopProtocol.SupportsControlStatus(certificate), "host advertises control status");
+            Check(DesktopProtocol.SupportsPresence(certificate), "host advertises optional connection activity");
+            Check(DesktopProtocol.SupportsSharedInput(certificate), "host arbitrates simultaneous input");
+            Check(DesktopProtocol.SupportsSharedTerminal(certificate), "host supports a terminal for each desktop");
             Check(DesktopProtocol.SessionHost(certificate) == Environment.MachineName, "authenticated v2 host name");
             Check(DesktopProtocol.SupportsAgentFiles(certificate), "agent file capability is separate from manual offers");
             Check(DesktopProtocol.SupportsTerminalShortcut(certificate), "new host advertises the viewer terminal shortcut");
@@ -381,10 +468,16 @@ internal static class ProtocolTests
                 using (X509Certificate2 original = legacy.CreateSelfSigned(
                     DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(1)))
                     Check(DesktopProtocol.SessionHost(original) == null && !DesktopProtocol.SupportsPointer(original) &&
-                        !DesktopProtocol.SupportsPerformance(original) &&
+                        !DesktopProtocol.SupportsFrameDelta(original) && !DesktopProtocol.SupportsPresence(original) &&
+                        !DesktopProtocol.SupportsPerformance(original) && !DesktopProtocol.SupportsControlStatus(original) &&
+                        !DesktopProtocol.SupportsSharedInput(original) && !DesktopProtocol.SupportsSharedTerminal(original) &&
                         !DesktopProtocol.SupportsFileTransfer(original) && !DesktopProtocol.SupportsViewport(original) &&
                         !DesktopProtocol.SupportsTerminalShortcut(original) && !DesktopProtocol.SupportsAgentFiles(original),
                         "older hosts use the desktop-only stream");
+                legacy.CertificateExtensions.Add(certificate.Extensions["1.3.6.1.4.1.32473.45831.6"]);
+                using (var exclusive = legacy.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(1)))
+                    Check(DesktopProtocol.SupportsControlStatus(exclusive) && !DesktopProtocol.SupportsSharedInput(exclusive),
+                        "original control-status hosts still grant only one viewer keyboard access");
             }
             string normalized = DesktopProtocol.NormalizeCode(code);
             Check(normalized.Length == 48 && DesktopProtocol.NormalizeCode(code.ToLowerInvariant().Replace('-', ' ')) ==
@@ -441,6 +534,8 @@ internal static class ProtocolTests
         testTcp = Array.IndexOf(args, "--tcp") >= 0;
         byte[] jpeg = Jpeg();
         CheckPackets(jpeg);
+        CheckControlStatus();
+        CheckPresence();
         CheckPointers();
         CheckPerformance();
         CheckGpus();

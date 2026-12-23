@@ -107,21 +107,24 @@ namespace LanDesktop.Direct
         private void ArrangeFrame()
         {
             if (!installed || WindowState == FormWindowState.Minimized || ClientSize.Width < 1 || ClientSize.Height < 1) return;
-            int right = ClientSize.Width - Px(9);
+            bool maximized = WindowState == FormWindowState.Maximized;
+            int right = ClientSize.Width - (maximized ? 0 : Px(9));
+            int top = maximized ? 0 : Px(6);
+            int width = Px(42), height = maximized ? captionHeight : Px(28);
             foreach (var button in new[] { close, maximize, minimize })
             {
                 if (button == null) continue;
-                right -= Px(40);
-                button.SetBounds(right, Px(6), Px(38), Px(28));
+                right -= width;
+                button.SetBounds(right, top, width, height);
             }
             if (maximize != null)
             {
-                maximize.AccessibleName = WindowState == FormWindowState.Maximized ? "还原" : "最大化";
+                maximize.AccessibleName = maximized ? "还原" : "最大化";
                 maximize.Invalidate();
             }
             if (!nativeCorners)
             {
-                if (WindowState == FormWindowState.Maximized) Region = null;
+                if (maximized) Region = null;
                 else using (var shape = Art.Round(ClientRectangle, Px(12))) Region = new Region(shape);
             }
         }
@@ -184,7 +187,10 @@ namespace LanDesktop.Direct
                 if (left) return 10;
                 if (right) return 11;
             }
-            return p.Y < captionHeight ? Caption : Client;
+            if (p.Y >= captionHeight || (close != null && close.Bounds.Contains(p)) ||
+                (maximize != null && maximize.Bounds.Contains(p)) ||
+                (minimize != null && minimize.Bounds.Contains(p))) return Client;
+            return Caption;
         }
 
         private void Command(int action)
@@ -252,11 +258,16 @@ namespace LanDesktop.Direct
                 DoubleBuffered = true;
                 FlatStyle = FlatStyle.Flat;
                 Anchor = AnchorStyles.Top | AnchorStyles.Right;
-                Click += delegate { window.Command(action); };
+                Click += delegate {
+                    // WinForms raises Click before releasing the mouse. Windows
+                    // ignores these system commands while a child owns capture.
+                    if (Capture) Capture = false;
+                    window.Command(action);
+                };
                 MouseEnter += delegate { over = true; Invalidate(); };
                 MouseLeave += delegate { over = pressed = false; Invalidate(); };
-                MouseDown += delegate { pressed = true; Invalidate(); };
-                MouseUp += delegate { pressed = false; Invalidate(); };
+                MouseDown += delegate(object sender, MouseEventArgs e) { pressed = e.Button == MouseButtons.Left; Invalidate(); };
+                MouseCaptureChanged += delegate { if (!Capture) { pressed = false; Invalidate(); } };
             }
 
             protected override void OnPaint(PaintEventArgs e)
@@ -268,13 +279,18 @@ namespace LanDesktop.Direct
                 Color color = window.ForeColor;
                 if (over)
                 {
-                    if (action == Exit) color = window.BackColor.GetBrightness() < .5f ? Color.LightPink : Color.Firebrick;
-                    Art.Tile(g, Rectangle.Inflate(ClientRectangle, -1, -1), 4 * scale, Color.FromArgb(pressed ? 55 : 30, color),
-                        Color.FromArgb(35, color), scale);
+                    Color fill = Color.FromArgb(pressed ? 55 : 30, color);
+                    if (action == Exit)
+                    {
+                        color = Color.White;
+                        fill = pressed ? Color.FromArgb(178, 32, 42) : Color.FromArgb(207, 44, 55);
+                    }
+                    Art.Tile(g, RectangleF.Inflate(ClientRectangle, -2 * scale, -scale), 7 * scale,
+                        fill, Color.Transparent, 0);
                 }
                 g.TranslateTransform(Width / 2f, Height / 2f);
                 g.ScaleTransform(scale, scale);
-                using (var pen = new Pen(color, 1.35f))
+                using (var pen = new Pen(color, 1.65f))
                 {
                     pen.StartCap = pen.EndCap = LineCap.Round;
                     if (action == Minimize) g.DrawLine(pen, -5, 0, 5, 0);
@@ -285,10 +301,10 @@ namespace LanDesktop.Direct
                     }
                     else if (window.WindowState == FormWindowState.Maximized)
                     {
-                        Art.Tile(g, new RectangleF(-2.5f, -5.5f, 8, 8), 2, Color.Transparent, color, 1.3f);
-                        Art.Tile(g, new RectangleF(-5.5f, -2.5f, 8, 8), 2, window.BackColor, color, 1.3f);
+                        Art.Tile(g, new RectangleF(-2.5f, -5.5f, 8, 8), 2, Color.Transparent, color, pen.Width);
+                        Art.Tile(g, new RectangleF(-5.5f, -2.5f, 8, 8), 2, window.BackColor, color, pen.Width);
                     }
-                    else Art.Tile(g, new RectangleF(-5, -5, 10, 10), 2, Color.Transparent, color, 1.3f);
+                    else Art.Tile(g, new RectangleF(-5, -5, 10, 10), 2, Color.Transparent, color, pen.Width);
                 }
             }
         }

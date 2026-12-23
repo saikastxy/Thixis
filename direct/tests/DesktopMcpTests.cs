@@ -7,6 +7,7 @@ using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
 using System.Net.Security;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Threading;
@@ -33,9 +34,15 @@ internal static class DesktopMcpTests
         private readonly Task receiving;
         public readonly SslStream Wire;
         public bool PointerEnabled;
+        public readonly bool Invitation, SharedInput, SharedTerminal, Presence;
+        public bool LastAgentInput;
 
         public Host(X509Certificate2 cert, string target, bool invitation)
         {
+            Invitation = invitation;
+            SharedInput = !invitation && DesktopProtocol.SupportsSharedInput(cert);
+            SharedTerminal = SharedInput && DesktopProtocol.SupportsSharedTerminal(cert);
+            Presence = DesktopProtocol.SupportsPresence(cert);
             string code = invitation ? DesktopProtocol.PairingCode(cert) : "fixture-paired-controller";
             viewer = new DesktopViewer(target, code, invitation, delegate { });
             Check(viewer.Handle != IntPtr.Zero, "Viewer window handle");
@@ -54,16 +61,82 @@ internal static class DesktopMcpTests
             {
                 byte tag = DesktopProtocol.ReadTag(Wire);
                 if (tag == DesktopProtocol.EnablePointer) { PointerEnabled = true; continue; }
+                if (tag == DesktopProtocol.EnableFrameDelta) continue;
                 if (tag == DesktopProtocol.EnableFileTransfer || tag == DesktopProtocol.EnableTerminalShortcut) continue;
+                if (Presence && tag == DesktopProtocol.AgentActivity) continue;
                 if (files != null && FileTransfer.IsPacket(tag)) { files.ReadPacket(tag); continue; }
+                LastAgentInput = Presence && tag == DesktopProtocol.AgentInput;
+                if (LastAgentInput) tag = DesktopProtocol.ReadTag(Wire);
                 var input = DesktopProtocol.ReadInput(Wire, tag);
                 if (includeViewport || input.Kind != InputKind.Viewport) return input;
+            }
+        }
+
+        public void SetControl(bool owner, int count)
+        {
+            DesktopProtocol.WriteControlStatus(Wire, owner, count);
+            var surface = (ViewerSurface)viewer.Controls[0];
+            string label = SharedInput && count > 1 ? (owner ? "最高优先" : "共享操作") : (owner ? "控制中" : "仅观看");
+            Check(SpinWait.SpinUntil(delegate {
+                System.Windows.Forms.Application.DoEvents();
+                return viewer.SupportsAttachedTerminal == (owner || SharedTerminal) && (viewer.ClipboardService != null) == owner &&
+                    surface.Access.ViewOnly == (!owner && !SharedInput) && viewer.Text.Contains(label + " " + count + "/4");
+            }, 5000), "viewer did not apply authenticated role and connection count");
+        }
+
+        public void ResetSharedInput()
+        {
+            var surface = (ViewerSurface)viewer.Controls[0];
+            surface.Tools.Run(GlassAction.ResetInput);
+            Check(ReadInput().Kind == InputKind.ReleaseAll && !LastAgentInput, "reset must stay a manual input");
+        }
+
+        private DesktopAttachment.Lease OpenTerminal(byte seed)
+        {
+            var opening = Task.Run(() => viewer.TerminalService.Acquire());
+            Check(DesktopProtocol.ReadTag(Wire) == (SharedTerminal ? DesktopProtocol.StartSharedTerminal :
+                DesktopProtocol.StartAgentTerminal), "viewer did not negotiate the correct terminal protocol");
+            var key = Enumerable.Repeat(seed, DesktopProtocol.TerminalKeyBytes).ToArray();
+            Wire.WriteByte(DesktopProtocol.TerminalReady);
+            Wire.WriteByte((byte)key.Length);
+            Wire.Write(key, 0, key.Length);
+            Wire.Flush();
+            Check(opening.Wait(5000) && opening.Result.Key == Convert.ToBase64String(key), "terminal credential was not delivered");
+            return opening.Result;
+        }
+
+        public void CheckTerminalHandoff()
+        {
+            using (var original = OpenTerminal(1))
+            {
+                if (Presence) DesktopProtocol.WritePresence(Wire, new DesktopPresence(15, 5, 5, 1));
+                SetControl(false, 4);
+                Check(Presence ? viewer.Presence != null && viewer.Presence.Agents == 5 &&
+                    viewer.Presence.Self == 1 : viewer.Presence == null, "viewer received negotiated agent colors");
+                Check(original.Active == SharedTerminal, "only legacy host terminals should end on priority change");
+                if (!SharedTerminal) return;
+                using (var second = viewer.TerminalService.Acquire())
+                    Check(second.Key == original.Key, "the current desktop should keep the same credential");
+                DesktopProtocol.WriteTag(Wire, DesktopProtocol.TerminalEnded);
+                Check(SpinWait.SpinUntil(() => !original.Active, 5000), "lost listener retained a stale credential");
+                using (var replacement = OpenTerminal(2))
+                    Check(original.Key != replacement.Key, "a lower-priority desktop can obtain a new credential");
+                Check(DesktopProtocol.ReadTag(Wire) == DesktopProtocol.StopAgentTerminal, "replacement did not stop normally");
             }
         }
 
         public void CheckControlsBeforeFrame()
         {
             var surface = (ViewerSurface)viewer.Controls[0];
+            // The first role notification refreshes the hidden test form and
+            // requests its fitted viewport. Read it before the higher-priority
+            // reset can overtake it and leave it in front of the 100% request.
+            if (!Invitation)
+            {
+                var initial = ReadInput(includeViewport: true);
+                Check(initial.Kind == InputKind.Viewport && initial.X == surface.ClientSize.Width &&
+                    initial.Y == surface.ClientSize.Height, "initial shared desktop requests the fitted viewport");
+            }
             surface.Tools.Update("waiting", true, true, false, false);
             surface.Tools.Run(GlassAction.ResetInput);
             Check(ReadInput().Kind == InputKind.ReleaseAll, "reset reaches the TLS peer before the first image");
@@ -115,6 +188,15 @@ internal static class DesktopMcpTests
         string id = null;
         Check(SpinWait.SpinUntil(() => (id = client.Find(target)) != null, 5000), "Approved target missing: " + target);
         Check(Failed(client.Call("desktop_screenshot", new { session = id })), "Screenshot before first frame");
+        if (!host.Invitation)
+        {
+            Check(DesktopProtocol.ReadTag(host.Wire) == DesktopProtocol.EnableControlStatus,
+                "control-code session requests status before other capabilities");
+        }
+        if (host.Presence)
+            Check(DesktopProtocol.ReadTag(host.Wire) == DesktopProtocol.EnablePresence,
+                "new viewer requests activity only after approval");
+        if (!host.Invitation) host.SetControl(true, 1);
         host.CheckControlsBeforeFrame();
         Check(host.PointerEnabled, "viewer opted in to independent pointer updates");
         DesktopProtocol.WriteFrame(host.Wire, 13, 9, jpeg);
@@ -127,7 +209,36 @@ internal static class DesktopMcpTests
         }, 5000), "Missing remote frame");
         Check(Object.Equals(image["mimeType"], "image/jpeg") && Object.Equals(image["data"],
             Convert.ToBase64String(jpeg)), "Wrong desktop image");
+        if (host.Presence) Check(DesktopProtocol.ReadTag(host.Wire) == DesktopProtocol.AgentActivity,
+            "successful screenshot signals activity without injecting input");
         return id;
+    }
+
+    private static void ControlHandoff(McpTestClient client, Host host, string session)
+    {
+        host.CheckTerminalHandoff();
+        var info = client.Sessions("desktop_sessions").Single(row => row["session"] == session);
+        Check(info["summary"].Contains(host.SharedInput ? "共享操作 4/4" : "仅观看 4/4") && !Boolean.Parse(info["agent_files"]),
+            "lower-priority session advertises its current permissions");
+        Check(!Failed(client.Call("desktop_screenshot", new { session })), "shared desktop remains visible");
+        Check(Failed(client.Call("desktop_click", new { session, x = 1, y = 1 })) != host.SharedInput &&
+            Failed(client.Call("desktop_key", new { session, keys = new[] { 65 } })) != host.SharedInput,
+            "MCP input follows negotiated host arbitration");
+        if (host.SharedInput)
+        {
+            Check(info["summary"].Contains("同时操作时后加入者优先"), "MCP priority hint");
+            foreach (var kind in new[] { InputKind.ButtonDown, InputKind.ButtonUp, InputKind.KeyDown, InputKind.KeyUp })
+                Check(host.ReadInput().Kind == kind && host.LastAgentInput == host.Presence,
+                    "shared input origin must follow negotiation");
+            host.ResetSharedInput();
+        }
+        var files = client.Call("desktop_download_file", new { session, local_path = "test", remote_path = "test" });
+        Check(Failed(files) && Parts(files).Single()["text"].ToString().Contains(host.SharedInput ? "仅最后加入" : "仅可观看"),
+            "lower-priority file request was not rejected before transfer");
+        host.SetControl(true, 2);
+        Check(!Failed(client.Call("desktop_move", new { session, x = 2, y = 3 })) &&
+            host.ReadInput().Kind == InputKind.Move, "control recovery or input replay");
+        host.SetControl(true, 1);
     }
 
     private static string Cli(string executable, string command, bool success = true)
@@ -473,6 +584,25 @@ internal static class DesktopMcpTests
         }
     }
 
+    private static X509Certificate2 LegacyTerminalHost(X509Certificate2 current, bool sharedInput)
+    {
+        using (var key = new RSACng(2048))
+        {
+            var request = new CertificateRequest("CN=LanDesktop", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            foreach (var ext in current.Extensions)
+                if (ext.Oid.Value != "1.3.6.1.4.1.32473.45831.8" && ext.Oid.Value != "1.3.6.1.4.1.32473.45831.10" &&
+                    (sharedInput || ext.Oid.Value != "1.3.6.1.4.1.32473.45831.7"))
+                    request.CertificateExtensions.Add(ext);
+            using (var cert = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(1)))
+            {
+                string password = Guid.NewGuid().ToString("N");
+                byte[] pfx = cert.Export(X509ContentType.Pfx, password);
+                try { return new X509Certificate2(pfx, password, X509KeyStorageFlags.UserKeySet); }
+                finally { Array.Clear(pfx, 0, pfx.Length); }
+            }
+        }
+    }
+
     private static void Exercise(string executable)
     {
         string target = "MCP-check-" + Guid.NewGuid().ToString("N");
@@ -488,9 +618,19 @@ internal static class DesktopMcpTests
             }
             Check(client.Find(target) == null, "Declined desktop visible");
 
+            foreach (bool sharedInput in new[] { false, true })
+            using (var legacy = LegacyTerminalHost(cert, sharedInput))
+            using (var oldHost = new Host(legacy, target, false))
+            {
+                Check(!oldHost.SharedTerminal && oldHost.SharedInput == sharedInput,
+                    "legacy terminals are independent of shared mouse and keyboard support");
+                ControlHandoff(client, oldHost, Approve(client, oldHost, target, Picture(Color.Blue)));
+            }
+
             using (var second = new Host(cert, target + "-B", false))
             {
                 string b = Approve(client, second, target + "-B", Picture(Color.Blue));
+                ControlHandoff(client, second, b);
                 Ssh(client, target + "-B", b);
                 string a;
                 using (var first = new Host(cert, target, true))

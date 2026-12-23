@@ -44,7 +44,7 @@ namespace LanDesktop.Direct
 
         public void ForgetProjects()
         {
-            if (Server == null) Projects = Empty;
+            if (Server == null && !WithDesktop) Projects = Empty;
         }
 
         public void ResetCode()
@@ -77,18 +77,36 @@ namespace LanDesktop.Direct
             Notify();
         }
 
+        // A desktop address change invalidates the old project connections
+        // and code. Preserve the owner's folder choices and permission bits.
+        public void RebindDesktop(LanSubnet local, string network = null)
+        {
+            if (!WithDesktop) return;
+            if (Server != null) Server.Dispose();
+            Server = null;
+            try
+            {
+                if (local != null && network != null)
+                {
+                    HostDesktop.RequireAvailable();
+                    Server = new ProjectServer(local, Projects, network);
+                }
+            }
+            finally { Notify(); }
+        }
+
         public void EndDesktop()
         {
             if (!WithDesktop) return;
-            if (!KeepAfterDesktop) { Stop(); return; }
+            if (!KeepAfterDesktop || Server == null) { Stop(); return; }
             WithDesktop = KeepAfterDesktop = false;
             Notify();
         }
 
         public void Stop()
         {
-            if (Server == null) return;
-            Server.Dispose();
+            if (Server == null && !WithDesktop) return;
+            if (Server != null) Server.Dispose();
             Server = null;
             WithDesktop = KeepAfterDesktop = false;
             Notify();

@@ -331,6 +331,7 @@ namespace LanDesktop.Direct
             lock (gate)
             {
                 if (disposed || request == null) return;
+                if (replace && canStartTransfer != null && !canStartTransfer()) replace = false;
                 if (request == remoteOverwrite)
                 {
                     remoteOverwrite = null;
@@ -518,7 +519,8 @@ namespace LanDesktop.Direct
             AgentFailure failure;
             try
             {
-                if (receiving ? incoming != null : outgoing != null) failure = AgentFailure.Busy;
+                if (canStartTransfer != null && !canStartTransfer()) failure = AgentFailure.Denied;
+                else if (receiving ? incoming != null : outgoing != null) failure = AgentFailure.Busy;
                 else
                 {
                     string target = HostPath(path, receiving);
