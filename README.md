@@ -4,7 +4,7 @@
 
 Thixis 是一款局域网远程桌面与项目协作工具。你可以在笔记本上接着操作工作站的 Windows 桌面，也可以只共享一个项目文件夹，让多台电脑上的编程助手读写同一份代码。设备在可信局域网内直连，无需云端中转。
 
-[快速上手](#快速上手) · [使用指南](GUIDE.md) · [Agent 接入](agent/CONNECT.md) · [更新日志](CHANGELOG.md) · [从源码构建](#从源码构建)
+[快速上手](#快速上手) · [Agent 协作架构](#agent-协作架构) · [使用指南](GUIDE.md) · [Agent 接入](agent/CONNECT.md) · [更新日志](CHANGELOG.md) · [从源码构建](#从源码构建)
 
 | [共享桌面](GUIDE.md#直接操作当前-windows-桌面) | [共享项目](GUIDE.md#多台电脑的-agent-协作同一项目) |
 | :--- | :--- |
@@ -19,6 +19,12 @@ Thixis 是一款局域网远程桌面与项目协作工具。你可以在笔记�
 | ![从局域网设备列表选择工作站并输入控制码](assets/ui/controller-light.png) | ![选择共享网络、设置控制码和开启共享](assets/ui/host-dark.png) |
 
 </details>
+
+## 多台电脑的 Agent 如何分工
+
+以开发一个新功能为例，三台笔记本上的 Agent 分别连接工作站上的同一份项目。启用 [Tagent](#让-tagent-接待远程-agent) 后，各个 Agent 先说明目标。工作站上的 Tagent 据此建议由 A1 实现功能、A2 编写测试、A3 更新文档，并说明合并和验证的先后顺序。
+
+![三台笔记本上的小机器人分别佩戴代码、测试和文档徽章。三条连接汇聚到工作站，Tagent 机器人抱着共享项目文件夹协调分工。](assets/concepts/tagent-collaboration.png)
 
 ## 快速上手
 
@@ -50,11 +56,34 @@ Thixis 是一款局域网远程桌面与项目协作工具。你可以在笔记�
 
 项目码与桌面控制码分开验证。最多 8 台项目控制端可与 4 台桌面控制端同时连接。**持项目码的人可以从清单中任选一个项目，重连后可以改选。** 调整清单或权限会断开项目连接并更换项目码。项目工具只在选定目录内操作，写入限已有目录中的 UTF-8 文本，不提供桌面或命令执行权限。
 
+### 让 Tagent 接待远程 Agent
+
+在被控端打开 **Agent 项目 → Tagent 设置**，可选本机已有的 GGUF 权重、本地模型服务或线上 API。在「线上 API」的服务商下拉菜单中可选 **DeepSeek、通义千问、Kimi、智谱、OpenAI**，也可自定义接口。Tagent 默认关闭，无需模型即可使用原有功能。启用后，项目窗口的菱形点阵旁会显示模型来源和接待进度。
+
+远程 Agent 先说明访问目的，等待 Tagent 返回所选项目的概况和建议。同一项目有多名 Agent 时，Tagent 会按各自目的协调分工、合并和验证顺序。不同项目分别规划。每名 Agent 请单独建立项目连接。
+
+**线上模式会把项目概况资料和访问目的发送给所选服务商。** 请先阅读[数据范围和模型配置](GUIDE.md#设置-tagent)，再按 [MCP 接入流程](agent/CONNECT.md#等待-tagent-答复)使用。
+
+<details>
+<summary>查看 Tagent 设置和双 Agent 规划状态（示例项目）</summary>
+
+| 选择本地权重 | 同一项目的两名 Agent 正在等待计划 |
+| :--- | :--- |
+| ![选择 llama.cpp 程序和 GGUF 权重](assets/ui/tagent-gguf.png) | ![青绿色菱形点阵旁显示本地服务和规划中人数](assets/ui/tagent-active.png) |
+
+</details>
+
 ### 同时连接多台设备
 
 在 Windows 控制端的[「多设备协作」](GUIDE.md#在控制端连接多台设备)窗口，每个标签对应一个项目或一条 Agent 终端连接。切换标签时任务继续运行，关闭标签只断开该连接。
 
 例如，让 Agent 同时检查两台工作站上的代码版本，再将测试结果写入项目交接记录。通过 MCP（模型上下文协议）接入的客户端可用 `desktop_sessions` 按地址查找会话，用 [`terminal_run_many`](agent/CONNECT.md#在一个-mcp-客户端协调多台设备) 向最多 8 条已授权终端会话分别发送命令。
+
+## Agent 协作架构
+
+开发 Agent 通过本机的 [MCP 服务](agent/CONNECT.md#使用-agent-项目)和 Controller 向 Host 发起请求。蓝色实线表示请求，橙色虚线表示返回结果。Host 负责检查项目权限和文件版本。在工作站上运行测试还需要[单独授权终端](GUIDE.md#让控制机-agent-使用终端)。
+
+![开发 Agent 通过控制端查询 Tagent 计划、读写共享项目，并通过另行授权的终端运行测试](assets/concepts/agent-harness.svg)
 
 ## 其他连接方式
 

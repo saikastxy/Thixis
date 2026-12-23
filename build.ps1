@@ -64,7 +64,8 @@ $deviceIdentity = Join-Path $direct 'DesktopDeviceIdentity.cs'
 $desktopSources = $theme + @('/r:System.Numerics.dll', $connection, $protocol, $controlCode, $discovery, $networkIdentity, $transfer, $agentTransfer, $transferWindow,
     $overwriteDialog, (Join-Path $direct 'DesktopAttachment.cs'), (Join-Path $direct 'ClipboardWindow.cs'), (Join-Path $direct 'TerminalPairingDialog.cs'))
 $projectShared = @((Join-Path $direct 'ProjectProtocol.cs'), (Join-Path $direct 'ProjectWindow.cs'))
-$projectHost = @('/r:System.IO.Compression.dll', (Join-Path $direct 'ProjectArchive.cs'),
+$projectHost = @('/r:System.IO.Compression.dll', '/r:System.Net.Http.dll', (Join-Path $direct 'ProjectArchive.cs'),
+    (Join-Path $direct 'TagentModel.cs'), (Join-Path $direct 'TagentHarness.cs'), (Join-Path $direct 'TagentWindow.cs'),
     (Join-Path $direct 'ProjectFiles.cs'), (Join-Path $direct 'ProjectSession.cs'),
     (Join-Path $direct 'ProjectServer.cs'), (Join-Path $direct 'ProjectSharing.cs'), (Join-Path $direct 'HostProjectWindow.cs'))
 $projectClient = @((Join-Path $direct 'SessionInfo.cs'), (Join-Path $direct 'ProjectClient.cs'), (Join-Path $direct 'ControllerProjectWindow.cs'))
@@ -163,6 +164,8 @@ Invoke-Compiler ($mcpChecks + @('/main:ProjectTests',
     '/r:System.Drawing.dll', '/r:System.Windows.Forms.dll', '/r:System.Numerics.dll', "/out:$projectTests",
     $protocol, $controlCode, $deviceIdentity, $transfer, $agentTransfer, $mcpClient, (Join-Path $direct 'HostShare.cs'),
     (Join-Path $direct 'tests\HostShareTests.cs'), (Join-Path $direct 'tests\ProtocolTests.cs'),
+    (Join-Path $direct 'tests\TagentModelTests.cs'), (Join-Path $direct 'tests\TagentTests.cs'),
+    (Join-Path $direct 'tests\TagentWindowTests.cs'),
     (Join-Path $direct 'tests\ProjectTests.cs')) +
     $theme + $desktopPipe + $projectShared + $projectClient + $projectHost + $hostPerformance)
 & $projectTests $mcpAgent
@@ -198,7 +201,9 @@ if ($LASTEXITCODE -ne 0) { throw 'Agent bridge checks failed.' }
 
 $deliveryFiles = @('README.md', 'CHANGELOG.md', 'GUIDE.md', 'LICENSE', 'security/ControllerFirewall.ps1',
     'assets/concepts/thixis.svg', 'assets/concepts/shared-desktop.svg', 'assets/concepts/shared-project.svg',
-    'assets/ui/controller-light.png', 'assets/ui/host-dark.png',
+    'assets/concepts/agent-harness.svg', 'assets/concepts/tagent-collaboration.png',
+    'assets/ui/controller-light.png', 'assets/ui/host-dark.png', 'assets/ui/tagent-active.png', 'assets/ui/tagent-gguf.png',
+    'assets/ui/tagent-online.png',
     'agent/server.py', 'agent/workspace.py', 'agent/README.md', 'agent/CONNECT.md', 'agent/TERMINAL.md',
     'agent/HOST-CODEX.md', 'third-party/libjpeg-turbo/UPSTREAM.md',
     'third-party/libjpeg-turbo/LICENSE.md', 'third-party/libjpeg-turbo/README.ijg')

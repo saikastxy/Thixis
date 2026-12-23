@@ -73,7 +73,7 @@ namespace LanDesktop.Direct
         private const string Title = "Thixis · 被控端";
         private const string OfferPrefix = "有文件待接收 · ";
         private static readonly Color Ink = Thixis.Ink, Accent = Thixis.Accent;
-        private readonly ComboBox networks = new NetworkPicker();
+        private readonly ComboBox networks = new AcrylicPicker("未选择局域网网卡");
         private readonly SegmentBar mode = new SegmentBar("控制码直连", Glyph.Key, "一次性配对码", Glyph.Shield);
         private readonly TextBox pairing = new TextBox();
         private readonly Field codeField;
@@ -129,32 +129,6 @@ namespace LanDesktop.Direct
         [DllImport("user32.dll")]
         private static extern bool FlashWindowEx(ref FlashInfo info);
 
-        private sealed class NetworkPicker : ComboBox
-        {
-            public NetworkPicker()
-            {
-                SetStyle(ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer |
-                    ControlStyles.ResizeRedraw | ControlStyles.AllPaintingInWmPaint, true);
-                SelectedIndexChanged += delegate { Invalidate(); };
-                DropDownClosed += delegate { Invalidate(); };
-            }
-
-            protected override void OnPaint(PaintEventArgs e)
-            {
-                Graphics g = e.Graphics;
-                float s = g.DpiX / 96;
-                g.Clear(BackColor);
-                var area = new Rectangle(0, 0, Math.Max(1, Width - (int)(26 * s)), Height);
-                TextRenderer.DrawText(g, SelectedIndex < 0 ? "未选择局域网网卡" : Text, Font, area,
-                    Enabled && SelectedIndex >= 0 ? Ink : Thixis.Muted, TextFormatFlags.VerticalCenter |
-                    TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis |
-                    TextFormatFlags.NoPrefix);
-                g.TranslateTransform(Width - 12 * s, Height / 2f);
-                g.RotateTransform(90);
-                Art.Icon(g, Glyph.Collapse, -8 * s, -8 * s, 16 * s, Accent);
-            }
-        }
-
         private sealed class InterfaceItem
         {
             public readonly LanSubnet Local;
@@ -178,7 +152,6 @@ namespace LanDesktop.Direct
             networkLabel.Font = new Font(Font, FontStyle.Bold);
             networkLabel.UseMnemonic = false;
             panel.Controls.Add(networkLabel, 0, 1);
-            networks.DropDownStyle = ComboBoxStyle.DropDownList;
             networks.AccessibleName = "共享网络";
             refresh.Click += delegate { RefreshInterfaces(); };
             panel.Controls.Add(InputRow(new Field(networks, Glyph.Network, ""), refresh), 0, 2);
@@ -433,6 +406,9 @@ namespace LanDesktop.Direct
             timer.Enabled = active || share != null;
             projects.Text = !active ? (projectSharing.WithDesktop ? "Agent 项目 · 已暂停" : "Agent 项目") : projectSharing.Projects.Count == 0 ?
                 "Agent 项目 · 已开启，添加文件夹" : "Agent 项目 · 共享中 (" + projectSharing.Projects.Count + ")";
+            if (projectSharing.Tagent.Mode != TagentMode.Off)
+                projects.Text = "Agent 项目" + (active ? " · 共享中 (" + projectSharing.Projects.Count + ")" :
+                    projectSharing.WithDesktop ? " · 已暂停" : "") + " · Tagent " + TagentWindow.Caption(projectSharing.Tagent);
             start.Text = active ? "开始桌面共享" : "共享桌面和 Agent";
             stop.Text = active && projectSharing.KeepAfterDesktop ? "停止桌面共享" : "停止桌面和 Agent";
             if (share == null)

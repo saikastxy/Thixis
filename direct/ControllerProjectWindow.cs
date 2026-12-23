@@ -18,6 +18,7 @@ namespace LanDesktop.Controller
         private ProjectClient client;
         private ProjectOption[] options;
         private bool published, busy;
+        private string displayedTagent;
 
         public ControllerProjectWindow(string initial)
             : base("选择 Agent 项目", 3, "输入被控端地址和项目码，获取可用项目。", 36, 46, 42, 0, 61, 52)
@@ -53,6 +54,7 @@ namespace LanDesktop.Controller
                 if (client == null) return;
                 if (client.Closed) Disconnect("项目连接已结束，请重新获取项目。", true);
                 else if (published && client.Selected != null && Projects.Enabled) ShowSelection();
+                else if (published && client.Selected != null && client.TagentState != displayedTagent) ShowAgentState();
             };
             Disconnect("桌面共享会同时开启 Agent。也可以在被控端的「Agent 项目」中单独开启。");
         }
@@ -61,7 +63,7 @@ namespace LanDesktop.Controller
         {
             var selected = client == null ? null : client.Selected;
             Text = "项目 · " + (address.Text.Trim().Length == 0 ? "新连接" : address.Text.Trim()) +
-                (selected == null ? "" : " · " + selected.Name);
+                (selected == null ? "" : " · " + selected.Name + (selected.AgentId == null ? "" : " · " + selected.AgentId));
         }
 
         protected override void Dispose(bool disposing)
@@ -141,7 +143,8 @@ namespace LanDesktop.Controller
                         (item.ReadOnly ? "可读取文件与交接记录" : "可直接保存文件与交接记录"), item.ReadOnly));
                 if (list.Length == 1) Projects.SelectedIndex = 0;
                 Brand.State("等待选择", Thixis.Accent);
-                hint.Text = "你可以指定项目，也可以交给 Agent 选择。每条连接只能使用一个项目。";
+                hint.Text = current.TagentState == null ? "你可以指定项目，也可以交给 Agent 选择。每条连接只能使用一个项目。" :
+                    "已启用 Tagent。每个 Agent 请单独连接，选择项目后需说明访问目的。";
                 Report(current.Summary);
                 UpdateButtons();
                 RefreshTimer.Start();
@@ -178,8 +181,29 @@ namespace LanDesktop.Controller
             Projects.Items.Add(new Row(selected.Name, address.Text.Trim() + "　·　已锁定此连接的访问范围", selected.ReadOnly));
             Projects.Enabled = false;
             UpdateButtons();
-            Brand.State("MCP 已就绪", Thixis.Ready);
-            hint.Text = "请让 Agent 用 project_sessions 查找此连接，再用 project_context 获取目录、说明文档和最新交接记录。";
+            ShowAgentState();
+        }
+
+        private void ShowAgentState()
+        {
+            displayedTagent = client.TagentState;
+            Brand.State(displayedTagent == null ? "MCP 已就绪" : SessionInfo.TagentLabel(displayedTagent),
+                displayedTagent == "failed" ? Thixis.Alert : displayedTagent == null || displayedTagent == "ready" ? Thixis.Ready : Thixis.Accent);
+            switch (displayedTagent)
+            {
+                case "purpose_required":
+                    hint.Text = "请让 Agent 用 project_purpose 说明目标和范围。目的可能发送给在线模型，请勿包含敏感信息。";
+                    break;
+                case "waiting":
+                    hint.Text = "请让 Agent 用 project_tagent 查询答复，收到项目介绍和协作安排后再继续。";
+                    break;
+                case "failed":
+                    hint.Text = "请在 Host 检查模型设置，再让 Agent 用 project_purpose 提交相同目的重试。";
+                    break;
+                default:
+                    hint.Text = "请让 Agent 用 project_sessions 查找此连接，再用 project_context 获取目录、说明文档和最新交接记录。";
+                    break;
+            }
             Report(client.Summary);
         }
 

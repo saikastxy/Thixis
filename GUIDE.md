@@ -31,6 +31,46 @@ codex mcp add thixis_projects -- (Resolve-Path .\LanDesktopAgent.exe).Path --pro
 
 [工具参数、版本冲突与上下文示例](agent/CONNECT.md#使用-agent-项目) · [为已有 SSH 工作区配置项目清单](agent/README.md#可选的多项目清单)
 
+### 设置 Tagent
+
+Tagent 是运行在 Windows Host 上的项目协调助手。请同时更新两端的完整发布包，并重新加载 `LanDesktopAgent.exe` 的 MCP 服务。只使用原有流程时保持**关闭**，无需安装模型或设置密钥。独立 SSH 工作区、桌面和终端不走这套项目接待流程。
+
+在被控电脑上停止桌面共享，打开 **Host → Agent 项目 → Tagent 设置**。选择下表中的一种方式，点**应用设置**。设置保留到本次 Host 退出。若项目正在共享，应用设置会断开已有项目连接并更换项目码，协作者需要重新连接。
+
+| 方式 | 准备和填写 |
+| --- | --- |
+| 本地服务 | 先在 Ollama、LM Studio 或 llama.cpp 中加载已有模型并开启兼容 OpenAI 的接口。填写本机基础地址，如 `http://127.0.0.1:11434/v1`，再填服务中的模型 ID。本机服务需要认证时填写密钥环境变量名。只支持 `127.0.0.1`、`localhost` 或 `[::1]` |
+| GGUF 权重 | 用两个「浏览」按钮分别选取可信的 x64 `llama-server.exe` 和已有的 `.gguf` 文件。请把程序、依赖和权重放在共享目录及远程可写目录之外的本机固定磁盘上，不能经过链接或联接点。首次收到目的后启动 llama.cpp，使用随机回环端口，停止项目共享或重置项目码时结束进程。发布包不含推理程序或模型 |
+| 线上 API | 在「服务商」下拉菜单中选择厂商，核对自动填入的模型 ID 和密钥环境变量名。预设会直接连接该厂商。请在启动 Host 前设置好对应的密钥环境变量，界面只填**变量名**。应用时核对确认框中的厂商、模型、域名和资料范围，服务商可能收费 |
+
+**线上服务商预设**
+
+| 下拉选项 | 默认模型 ID | 密钥环境变量 | HTTPS 基础地址 |
+| --- | --- | --- | --- |
+| [DeepSeek](https://api-docs.deepseek.com/zh-cn/) | `deepseek-flash` | `DEEPSEEK_API_KEY` | `https://api.deepseek.com` |
+| [Qwen · 通义千问（北京）](https://help.aliyun.com/zh/model-studio/compatibility-of-openai-with-dashscope) | `qwen-plus` | `DASHSCOPE_API_KEY` | `https://dashscope.aliyuncs.com/compatible-mode/v1` |
+| [Kimi · 月之暗面](https://platform.kimi.com/docs/get-api-key) | `kimi-k3.1-pro` | `MOONSHOT_API_KEY` | `https://api.moonshot.cn/v1` |
+| [GLM · 智谱](https://docs.bigmodel.cn/cn/guide/develop/openai/introduction) | `glm-5.4` | `ZAI_API_KEY` | `https://open.bigmodel.cn/api/paas/v4` |
+| OpenAI | `gpt-5-mini` | `OPENAI_API_KEY` | `https://api.openai.com/v1` |
+
+模型 ID 和变量名可按账号权限修改。切换厂商时，各自的修改只在当前设置窗口中保留，点「应用设置」只启用选中的一项。预设地址只读。千问其他地域、独立工作空间地址或其他兼容 Chat Completions 的服务可选择「自定义接口」，自行填写与密钥匹配的 HTTPS 基础地址、模型 ID 和变量名。Host 会自动追加 `/chat/completions`。
+
+![线上 API 的服务商下拉菜单选中千问北京服务](assets/ui/tagent-online.png)
+
+可勾选**同一项目有多个 Agent 时使用高推理等级**。只有同一项目内至少两条连接已提交目的时才启用。DeepSeek 会打开思考模式并请求 `reasoning_effort=high`，千问使用 `enable_thinking=true`，其余接口请求 `reasoning_effort=high`。普通请求中 DeepSeek 和千问关闭思考，Kimi 和智谱的预设模型使用 `low`，其他接口使用默认等级。模型支持情况以厂商为准。
+
+**远程协作流程**
+
+1. 每个远程 Agent 使用单独的项目标签和连接，选择项目后，Host 会请它先说明目的并等待。仅获取清单或选择项目不会调用模型。相同 Windows 用户下的多个 MCP 进程共用一条项目连接时，Host 会把它们视为同一名 Agent。
+2. 远程 Agent 通过 [`project_purpose` 和 `project_tagent`](agent/CONNECT.md#等待-tagent-答复) 提交目的、获取摘要和计划。点阵旁会显示「等待目的」「规划中」「已答复」或「失败」的人数。控制端标签上的 A1、A2 等编号仅在当前项目内使用。
+3. 同一项目新增已声明目的的成员或已有成员断开时，Tagent 重新规划。下一次操作可能先收到更新后的计划。请按新计划核对分工、依赖和验证顺序，再重新发起需要的操作。原有只读权限、版本冲突检查、项目目录限制始终有效。Tagent 不会替 Agent 改文件或运行命令。
+
+**数据范围**　每次规划只读取所选项目的名称、读写权限、最多 40 个可见根目录条目的名称与类型，以及 `README.md`、`AGENTS.md`、`CONTRIBUTING.md` 各自开头最多 1600 个字符。模型还会收到同项目参与者的临时编号和访问目的。不会自动附带项目码、本机绝对路径、交接记录或其他文件正文。**文档片段本身也可能包含敏感内容**。同项目的 Agent 会收到同一份计划，可能看到彼此的目的，请勿提交密钥和隐私信息。
+
+线上模式的确认适用于本次设置生效期间的所有共享项目，包括之后由持控制码者添加的项目。请仅共享允许发往该接口的内容。本地服务也应核对所选模型确实在本机运行。需要停止调用时，先停止桌面共享，回到设置选择**关闭**并应用。已发送给服务商的数据无法撤回。
+
+**排查失败**　把鼠标放在 Host 的状态点阵上查看提示。模型需要支持聊天指令并按要求输出 JSON。线上高推理请求限三分钟，其他请求限两分钟，含 GGUF 首次加载。请检查服务是否运行、模型 ID、密钥环境变量、内存和推理等级支持。失败时项目读写保持暂停。修复后可用原目的重试，或由机主关闭 Tagent 并用新项目码重连。
+
 ### 在控制端连接多台设备
 
 1. 在 Controller 点**Agent 项目**，或在内置终端点**供 Agent 使用**，打开**多设备协作**窗口。点顶部的**添加项目**或**添加终端**，分别连接下一台设备。每个项目使用对应 Host 的项目码，每个终端单独授权。
@@ -241,6 +281,8 @@ SSH 使用独立的 TCP 22 连接。可以在被控端单独移除一个来源�
 ## 局域网和访问方向
 
 当前桌面使用 TCP 45831，Agent 项目使用 TCP 45836。两者都检查直连局域网、使用 TLS 1.2 并独立验证配对。请在防火墙中仅允许可信局域网访问 `Host.exe` 所需的端口。旧版项目连接使用 TCP 45831，请同时更新两端。
+
+开启 Tagent 无需增加局域网入站端口。GGUF 和本地服务使用回环连接，线上模式由 Host 向指定 HTTPS 接口发起出站请求。
 
 内置终端使用 TCP 45834，剪贴板使用 TCP 45835。即使沿用桌面授权，仍需允许 `LanTerminal` 在所用的可信局域网内通过对应端口通信。
 

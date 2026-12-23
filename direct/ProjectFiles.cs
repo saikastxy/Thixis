@@ -199,7 +199,7 @@ namespace LanDesktop.Direct
             }
         }
 
-        public object List(string path, string after)
+        public object List(string path, string after, int pageSize = PageSize)
         {
             string[] parts = Parts(path, true);
             if (after != "") CheckName(after);
@@ -212,7 +212,7 @@ namespace LanDesktop.Direct
                 {
                     string name = Path.GetFileName(item);
                     if (String.CompareOrdinal(name, after) <= 0 || name.StartsWith(".", StringComparison.Ordinal)) continue;
-                    if (page.Count > PageSize && String.CompareOrdinal(name, page.Keys[PageSize]) >= 0) continue;
+                    if (page.Count > pageSize && String.CompareOrdinal(name, page.Keys[pageSize]) >= 0) continue;
                     try
                     {
                         CheckName(name);
@@ -226,17 +226,17 @@ namespace LanDesktop.Direct
                         if (!EntryError(ex)) throw;
                         continue;
                     }
-                    if (page.Count > PageSize + 1) page.RemoveAt(PageSize + 1);
+                    if (page.Count > pageSize + 1) page.RemoveAt(pageSize + 1);
                 }
                 var entries = new List<object>();
                 string cursor = null;
                 foreach (var item in page)
                 {
-                    if (entries.Count == PageSize) break;
+                    if (entries.Count == pageSize) break;
                     entries.Add(new { name = item.Key, kind = item.Value });
                     cursor = item.Key;
                 }
-                return new { entries, next_after = page.Count > PageSize ? cursor : null };
+                return new { entries, next_after = page.Count > pageSize ? cursor : null };
             }
         }
 
@@ -246,7 +246,7 @@ namespace LanDesktop.Direct
                 ex is UnauthorizedAccessException || ex is NotSupportedException || ex is System.Security.SecurityException;
         }
 
-        public object Context()
+        private List<object> Excerpts(int limit, bool withVersion)
         {
             var docs = new List<object>();
             foreach (string name in new[] { "AGENTS.md", "README.md", "CONTRIBUTING.md" })
@@ -254,14 +254,29 @@ namespace LanDesktop.Direct
                 try
                 {
                     var file = (Document)ReadText(name, false);
-                    int length = Math.Min(8192, file.text.Length);
+                    int length = Math.Min(limit, file.text.Length);
                     if (length > 0 && Char.IsHighSurrogate(file.text[length - 1])) length--;
-                    docs.Add(new { path = name, text = file.text.Substring(0, length),
-                        truncated = length < file.text.Length, version = file.version });
+                    string text = file.text.Substring(0, length);
+                    bool truncated = length < file.text.Length;
+                    if (withVersion) docs.Add(new { path = name, text, truncated, version = file.version });
+                    else docs.Add(new { path = name, text, truncated });
                 }
                 catch (Exception ex) { if (!EntryError(ex)) throw; }
             }
-            return new { project = Description, root = List("", ""), documents = docs,
+            return docs;
+        }
+
+        // Separate allowlist for model input. Never send local paths, file versions,
+        // the shared checkpoint or arbitrary source files to the inference endpoint.
+        internal object TagentContext()
+        {
+            return new { name = Name, read_only = ReadOnly, root = List("", "", 40),
+                documents = Excerpts(1600, false) };
+        }
+
+        public object Context()
+        {
+            return new { project = Description, root = List("", ""), documents = Excerpts(8192, true),
                 checkpoint = ReadText(null, true), max_text_bytes = TextLimit, max_checkpoint_bytes = CheckpointLimit };
         }
 

@@ -435,6 +435,7 @@ internal static class ProjectTests
     [STAThread]
     public static int Main(string[] args)
     {
+        if (TagentModelTests.Fixture(args)) return 0;
         string root = Path.Combine(Path.GetTempPath(), "Thixis-projects-" + Guid.NewGuid().ToString("N"));
         try
         {
@@ -449,6 +450,9 @@ internal static class ProjectTests
             File.WriteAllText(Path.Combine(edit.Root, "README.md"), "项目说明");
             File.WriteAllText(Path.Combine(edit.Root, "AGENTS.md"), "协作规则");
             Local(root, edit, view);
+            TagentModelTests.Run();
+            TagentWindowTests.Run();
+            TagentTests.Run(root, args.Length > 0 ? args[0] : null);
             if (args.Length > 0)
             {
                 SharingModes(edit, false);

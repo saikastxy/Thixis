@@ -498,6 +498,54 @@ internal static class DesktopMcpTests
         return pipe;
     }
 
+    private static void TagentTools(string executable, McpTestClient desktop, string target)
+    {
+        int forwarded = 0;
+        using (var projects = new McpTestClient(executable, "--projects"))
+        using (var info = new SessionInfo(target, Environment.MachineName, "project"))
+        using (var pipe = new DesktopPipeServer(delegate(string name, Dictionary<string, object> args) {
+            if (name == "desktop_info") return info.Describe();
+            Interlocked.Increment(ref forwarded);
+            if (name == "project_purpose" && Object.Equals(args["purpose"], "补充测试"))
+                return new { structuredContent = new { tagent = new { state = "waiting" } } };
+            if (name == "project_tagent") return new { structuredContent = new { tagent = new { state = "ready" } } };
+            throw new InvalidOperationException("Unknown request");
+        }))
+        {
+            var choice = new Dictionary<string, object> {
+                { "project_id", Guid.NewGuid().ToString("N") }, { "name", "TagentFixture" }, { "read_only", true } };
+            info.UpdateProject(new ProjectOption(choice), true);
+            pipe.Start();
+            string schema = Json.Serialize(projects.Request("tools/list", new { }));
+            Check(schema.Contains("project_purpose") && schema.Contains("project_tagent") && schema.Contains("\"maxLength\":800"),
+                "Tagent tools unavailable in project-only mode");
+            var published = projects.Sessions("project_sessions").SingleOrDefault(s => s["target"] == target);
+            Check(published != null, "MCP project pipe not visible for Tagent tests");
+            Check(!Boolean.Parse(published["tagent_enabled"]) && published["agent_id"] == null &&
+                !published["summary"].Contains("Tagent "), "disabled project gained Tagent metadata");
+            string session = published["session"];
+            Check(Failed(projects.Call("project_purpose", new { session, purpose = "补充测试" })), "purpose sent to disabled project");
+            info.UpdateProject(null, true, "purpose_required");
+            var pending = projects.Sessions("project_sessions").Single(s => s["session"] == session);
+            Check(pending["project_status"] == "pending" && pending["agent_id"] == null &&
+                pending["next_step"].Contains("project_select"), "pending selection gained an agent ID");
+            Check(Failed(projects.Call("project_purpose", new { session, purpose = "补充测试" })), "purpose sent before selection");
+            info.UpdateProject(new ProjectOption(choice, "A12"), true, "purpose_required");
+            var entry = desktop.Sessions("desktop_sessions").SingleOrDefault(s => s["session"] == session);
+            Check(entry != null && Boolean.Parse(entry["tagent_enabled"]) && entry["tagent_state"] == "purpose_required" &&
+                entry["agent_id"] == "A12" && entry["summary"].Contains("A12") && entry["next_step"].Contains("project_purpose"),
+                "selected project did not identify its agent or ask for purpose");
+            Check(Failed(projects.Call("project_purpose", new { session, purpose = " " })) &&
+                Failed(projects.Call("project_purpose", new { session, purpose = new string('x', 801) })) &&
+                Failed(projects.Call("project_purpose", new { session, purpose = "补充测试", extra = true })) &&
+                Failed(projects.Call("project_tagent", new { session, extra = true })) && forwarded == 0,
+                "malformed, unselected or disabled Tagent request forwarded");
+            Check(Json.Serialize(projects.Call("project_purpose", new { session, purpose = "补充测试" })).Contains("waiting") &&
+                Json.Serialize(desktop.Call("project_tagent", new { session })).Contains("ready") && forwarded == 2,
+                "Tagent tools did not preserve the selected session across MCP modes");
+        }
+    }
+
     private static void MultipleDevices(string executable, McpTestClient client, string first, string second)
     {
         // The two devices deliberately report the same hostname. Match the
@@ -611,6 +659,7 @@ internal static class DesktopMcpTests
         {
             var list = client.Request("tools/list", new object());
             Check(((System.Collections.IList)list["tools"]).Count >= 9, "MCP tool discovery before pairing");
+            TagentTools(executable, client, target);
             using (var declined = new Host(cert, target, true))
             {
                 Check(client.Find(target) == null, "Pending consent exposed a desktop");

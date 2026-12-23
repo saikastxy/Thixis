@@ -1,0 +1,223 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1560" height="978" viewBox="0 0 1560 978" lang="zh-CN" role="img" aria-labelledby="th-title th-desc">
+  <title id="th-title">Thixis · 以 Agent 为中心的项目开发</title>
+  <desc id="th-desc">开发者向控制端的开发 Agent 提出目标。Agent 通过本机 MCP 服务和 Controller 访问被控端。启用 Tagent 时，Agent 提交目的并查询计划，收到最新计划后再发起项目操作。Host 在授权目录内按权限和版本读写文件与交接记录。Agent 可通过另行授权的终端运行测试，根据输出调整下一步，最后向开发者交付结果。</desc>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --paper:#fdfdfc; --ink:#17262b; --sub:#526168; --edge:#68797d;
+      --line:#cbd4d3; --side:#e6ebeb; --dots:#d6dcdb;
+      --mint:#018780; --wash:#d6f1ed; --mid:#84cfc5;
+      --send:#176ec2; --back:#bf5b19;
+    }
+    @media (prefers-color-scheme:dark) {
+      :root {
+        --paper:#171d20; --ink:#eaf1f1; --sub:#b6c4c7; --edge:#9cacae;
+        --line:#3b494c; --side:#283336; --dots:#394649;
+        --mint:#4ed7c5; --wash:#1a4545; --mid:#297974;
+        --send:#80c4ff; --back:#ffad70;
+      }
+    }
+    text {fill:var(--ink);font-family:"Segoe UI","Microsoft YaHei UI","PingFang SC","Noto Sans CJK SC",sans-serif;font-size:23px}
+    .label {font-size:27px;font-weight:600}
+    .note {font-size:20px;fill:var(--sub)}
+    .tech {font:19px Consolas,"SFMono-Regular",monospace;fill:var(--sub)}
+    .small {font-size:19px;fill:var(--sub)}
+    .center {text-anchor:middle}
+    .sent,.reply {stroke-width:2.7;stroke-linecap:round;fill:none;stroke:var(--send);marker-end:url(#th-to)}
+    .reply {stroke:var(--back);stroke-dasharray:9 8;marker-end:url(#th-from)}
+    .hair {fill:none;stroke:var(--line);stroke-width:1.5}
+    .drawing {stroke:var(--edge);stroke-width:.95;stroke-linejoin:round;stroke-linecap:round;fill:var(--paper)}
+    .slab {fill:var(--side)}
+    .tinted {fill:var(--wash);stroke:var(--mint)}
+    .aqua {fill:var(--mint);stroke:none}
+    .solid {fill:var(--ink);stroke:none}
+    .trace {fill:none;stroke:var(--mint);stroke-width:1.3}
+    .light {fill:none;stroke:var(--line)}
+    .inkline {fill:none;stroke:var(--ink);stroke-width:1.8}
+  </style>
+  <defs>
+    <g id="th-art">
+      <g id="th-brand">
+        <path class="solid" d="M-32-26l6-6L0-6l26-26 6 6L6 0l26 26-6 6L0 6l-26 26-6-6L-6 0Z"/>
+        <g id="th-tip">
+          <path class="solid" d="M-27-42H27l-5 5H2.5v19.5L0-15l-2.5-2.5V-37H-22Z"/>
+          <path class="aqua" d="M30-36l6-6 6 6-6 6Z"/>
+        </g>
+        <use href="#th-tip" transform="rotate(90)"/><use href="#th-tip" transform="rotate(180)"/><use href="#th-tip" transform="rotate(270)"/>
+      </g>
+      <g id="th-person" class="drawing">
+        <path class="slab" d="M-45 13 12 28 45 10v3L12 31-45 16Z"/>
+        <path d="M-45 13-12-5 45 10 12 28Z"/>
+        <path class="slab" d="M-36 12-16 1 27 12 7 23Z"/>
+        <path fill="none" stroke-width=".65" d="M-31 9 12 20M-26 6 17 17M-21 3 22 14M-30 13-10 2M-23 15-3 4M-16 17 4 6M-9 19 11 8M-2 21 18 10"/>
+        <path class="slab" d="M-14-7-11-39-8-41 47-27 45 10 42 12Z"/>
+        <g transform="matrix(1 .26 -.08 1 -11 -39)">
+          <rect width="56" height="36" rx="2"/>
+          <rect x="3" y="3" width="50" height="30" fill="var(--side)" stroke="none"/>
+          <circle cx="28" cy="14" r="5" class="solid"/>
+          <path class="solid" d="M18 28a10 8 0 0 1 20 0Z"/>
+          <path class="aqua" d="m45 9 3-3 3 3-3 3Z"/>
+        </g>
+      </g>
+      <g id="th-agent" class="drawing">
+        <g id="th-board">
+          <path class="slab" d="M-76 0 12 27 76 0v5L12 32-76 5Z"/>
+          <path d="M-76 0-12-27 76 0 12 27Z"/>
+          <path fill="none" d="M12 27v5m-80-28 11 3m2 1 4 1m92 9 7-3m3-1 7-3"/>
+          <path stroke="var(--mint)" stroke-width="2" d="m-5 24.5 2 .6m3 .9 2 .6m3 .9 2 .6"/>
+        </g>
+        <use href="#th-board" y="25"/>
+        <path class="light" d="M-63 25 11 48 63 25M-47 23l58 18 38-16"/>
+        <path class="tinted" d="M-56 12 8 31 56 12v13L8 44-56 25Z"/>
+        <path class="trace" d="M8 32v12m-57-18v-8m5 10v-8m5 10v-8m5 10v-8m5 10v-8m5 10v-8m5 10v-8m5 10v-8m30 8v-8m5 6v-8m5 6v-8m5 6v-8m5 6v-8m5 6v-8"/>
+        <use href="#th-board" y="6"/>
+        <path class="light" d="M-62 6-10-16 62 6 10 28Z"/>
+        <path class="trace" d="M-59 6-50 3l17 5m-20 2 13 4 9-4m0 7 9-4m8 9 10-5m10 11 13-6-9-3m17 2-11-4m20 0-14-4m27-1-9 4-13-4m27-4-18-5"/>
+        <g class="aqua">
+          <circle cx="-59" cy="6" r="1.8"/><circle cx="-53" cy="10" r="1.65"/><circle cx="-31" cy="17" r="1.6"/>
+          <circle cx="-14" cy="22" r="1.65"/><circle cx="6" cy="28" r="1.8"/><circle cx="31" cy="21" r="1.6"/>
+          <circle cx="40" cy="17" r="1.6"/><circle cx="53" cy="12" r="1.6"/><circle cx="62" cy="8" r="1.8"/>
+        </g>
+        <path class="slab" d="M-44-18 7 0 44-18V2L7 19-44 3Z"/>
+        <path fill="var(--mid)" stroke="var(--mint)" d="M-44-18 7 0 44-18v11L7 10-44-6Z"/>
+        <path class="tinted" d="M-44-18-7-35 44-18 7-1Z"/>
+        <path class="trace" d="M7-1v11M-36-9V0m5-7v9m5-7v9m5-7v9m5-7v9m5-7v9m5-7v9m5-7v9M16 6v9m5-11v9m5-12v9m5-11v9m5-11v9"/>
+        <path fill="var(--ink)" stroke="var(--ink)" d="M-45-38 7-21 45-38v4L7-17-45-34Z"/>
+        <path class="tinted" d="M-45-38-7-55 45-38 7-21Z"/>
+        <g transform="matrix(.9 .295 -.78 .35 0 -38)">
+          <path class="inkline" style="stroke-width:4" d="M-9-11-20 0-9 11M9-11 20 0 9 11M3-15-3 15"/>
+        </g>
+        <path class="aqua" d="M22-41l5-2 6 2-5 2Z"/>
+      </g>
+      <g id="th-harness" class="drawing">
+        <path class="slab" d="M-59 8 9 29 59 8v4L9 33-59 12Z"/>
+        <path d="M-59 8-9-13 59 8 9 29Z"/>
+        <path class="light" d="M-48 8-7-9 48 8 7 25Z"/>
+        <path class="trace" d="M-35 8 0 14 34 8M0 14V3M0 14 8 21"/>
+        <g id="th-peer">
+          <path class="tinted" d="M-12 0 2 4 12 0V5L2 9-12 5Z"/>
+          <path d="M-12 0-2-4 12 0 2 4Z"/>
+          <path class="aqua" d="M-5 0-1-2 5 0 1 2Z"/>
+        </g>
+        <use href="#th-peer" x="-36" y="3"/><use href="#th-peer" x="35" y="3"/><use href="#th-peer" x="7" y="15"/>
+        <path class="trace" d="M-36-3v-18L-8-32M35-3v-16L9-28M7 10V-6" stroke-dasharray="2 3"/>
+        <path class="slab" d="M-24-17 4-8 24-17v4L4-4-24-13Z"/>
+        <path d="M-24-17-4-26 24-17 4-8Z"/>
+        <path fill="var(--mid)" stroke="var(--mint)" d="M-19-28 3-20 19-28v11L3-10-19-17Z"/>
+        <path class="tinted" d="M-19-28-3-35 19-28 3-20Z"/>
+        <path class="trace" d="M3-20v10"/>
+        <path class="aqua" d="M-11-28-2-32 11-28 2-24Z"/>
+        <path d="M9 29v4" fill="none"/>
+      </g>
+      <g id="th-files" class="drawing">
+        <path class="slab" d="M-47 20-47-31-19-39 3-32 8-24 48-12V21L22 34Z"/>
+        <path class="tinted" d="M-47-31-19-39 3-32 8-24 48-12 22-3-18-15-23-23Z"/>
+        <path d="M-40-19-12-28 39-12V19L14 29-40 13Z"/>
+        <g transform="matrix(1 .3 -.08 1 -24 -42)">
+          <path d="M0 0H44L55 11V50H0Z"/>
+          <path class="slab" d="M44 0V11H55Z"/>
+          <path class="light" style="stroke-width:1.8" d="M8 9h17M8 15h27M8 21h12m4 0h17M8 27h20"/>
+          <path class="trace" d="M8 9h11M8 15h7M24 21h14"/>
+        </g>
+        <path class="slab" d="M-47 20-54-15 15 6 22 34Z"/>
+        <path class="tinted" d="M-54-15 15 6 41-3 48 21 22 35-47 20Z"/>
+        <path fill="var(--mid)" stroke="var(--mint)" d="M15 6 41-3 48 21 22 35Z"/>
+        <path class="inkline" d="M-31 1-37 5-29 13M-14 6-6 14-12 18M-20 3-24 17"/>
+        <path class="trace" d="M27 14 37 10m-9 14 10-4"/>
+      </g>
+      <g id="th-terminal" class="drawing">
+        <path class="slab" d="M-32 25-11 16 25 27 4 37Z"/>
+        <path d="M-10 4 6 8v16l-5 3-16-5 5-3Z"/>
+        <path class="slab" d="M-48-36-42-39 50-12v48l-6 3-92-27Z"/>
+        <g transform="matrix(1 .29 0 1 -48 -36)">
+          <rect width="92" height="49" rx="2"/>
+          <rect class="slab" x="4" y="4" width="84" height="41" rx="1"/>
+          <path class="inkline" d="m12 14 7 6-7 6m12 0h9"/>
+          <path class="trace" d="M12 35h36m6 0h6"/>
+          <path class="aqua" d="M64 16h16v16H64Z"/>
+          <path fill="none" stroke="var(--paper)" stroke-width="2" d="m67 24 4 4 6-8"/>
+        </g>
+      </g>
+      <g id="th-monitor" fill="none" stroke="var(--ink)" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="-12" y="-9" width="24" height="16" rx="2"/><path d="M0 7v4m-6 0H6"/>
+      </g>
+      <g id="th-server" fill="none" stroke="var(--ink)" stroke-width="1.7" stroke-linejoin="round">
+        <rect x="-11" y="-10" width="22" height="8" rx="2"/><rect x="-11" y="2" width="22" height="8" rx="2"/>
+        <path d="M-7-6h3M-7 6h3"/>
+      </g>
+    </g>
+    <pattern id="th-matrix" width="17" height="17" patternUnits="userSpaceOnUse"><circle cx="8.5" cy="8.5" r="1.55" fill="var(--dots)"/></pattern>
+    <marker id="th-to" viewBox="0 0 14 20" refX="12" refY="10" markerWidth="14" markerHeight="20" markerUnits="userSpaceOnUse" orient="auto">
+      <path d="m2 2 10 8-10 8" fill="none" stroke="var(--send)" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.7"/>
+    </marker>
+    <marker id="th-from" viewBox="0 0 14 20" refX="12" refY="10" markerWidth="14" markerHeight="20" markerUnits="userSpaceOnUse" orient="auto">
+      <path d="m2 2 10 8-10 8" fill="none" stroke="var(--back)" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.7"/>
+    </marker>
+  </defs>
+  <rect fill="var(--paper)" width="1560" height="978"/>
+  <use href="#th-brand" transform="translate(74 66) scale(.61)"/>
+  <text x="121" y="79" style="font-size:39px;font-weight:650">Thixis</text>
+  <path class="hair" d="M258 45V89M48 124H1512"/>
+  <text x="288" y="79" style="font-size:34px;font-weight:600">以 Agent 为中心的项目开发</text>
+  <path class="sent" d="M1090 66h72"/><text x="1181" y="74" class="note">发起请求</text>
+  <path class="reply" d="M1396 66h-72"/><text x="1416" y="74" class="note">返回结果</text>
+  <use href="#th-monitor" transform="translate(64 171) scale(1.15)"/>
+  <text x="94" y="180" class="label">控制端</text><text x="193" y="180" class="tech">Controller</text>
+  <use href="#th-server" transform="translate(1080 171) scale(1.15)"/>
+  <text x="1110" y="180" class="label">被控端</text><text x="1210" y="180" class="tech">Host</text>
+  <text x="816" y="178" class="note center">局域网直连</text>
+  <path class="hair" stroke-dasharray="5 7" d="M816 193v11M816 262v38M816 362v47M816 471v31M816 569v38M816 670v38M816 770v32"/>
+  <circle fill="url(#th-matrix)" cx="514" cy="486" r="198"/>
+  <rect fill="var(--paper)" x="321" y="429" width="395" height="103"/>
+  <use href="#th-person" transform="translate(134 487) scale(1.88)"/>
+  <text x="133" y="600" class="label center">开发者</text>
+  <path class="sent" d="M241 460h95"/><path class="reply" d="M336 514h-95"/>
+  <text x="289" y="439" class="note center">任务目标</text>
+  <text x="289" y="550" class="note center">交付结果</text>
+  <use href="#th-agent" transform="translate(514 486) scale(2.08)"/>
+  <rect fill="var(--paper)" x="392" y="276" width="244" height="62"/>
+  <text x="514" y="317" class="center" style="font-size:39px;font-weight:650">开发 Agent</text>
+  <rect fill="var(--paper)" x="342" y="624" width="344" height="68"/>
+  <text x="514" y="650" class="center">拆解目标 · 选择工具 · 核验结果</text>
+  <text x="514" y="686" class="note center">根据反馈决定下一步</text>
+  <path class="sent" d="M628 408h64q20 0 20-20V272q0-20 20-20h302"/>
+  <path class="reply" d="M1034 308H770q-20 0-20 20v86q0 20-20 20H628"/>
+  <path class="sent" d="M674 459h360"/><path class="reply" d="M1034 514H692"/>
+  <path class="sent" d="M692 539h38q20 0 20 20v78q0 20 20 20h264"/>
+  <path class="reply" d="M1034 718H732q-20 0-20-20V584q0-20-20-20H669"/>
+  <g class="center">
+    <text x="898" y="233">提交目的 · 查询计划</text><text x="898" y="345">项目概况 · 成员分工</text>
+    <text x="898" y="440">读取文件 · 按版本写入</text><text x="898" y="552">正文 · 新版本或冲突</text>
+    <text x="898" y="637">运行测试 · 查询进度</text><text x="898" y="755">输出 · 错误信息 · 退出码</text>
+  </g>
+  <use href="#th-harness" transform="translate(1140 281) scale(1.52)"/>
+  <use href="#th-files" transform="translate(1140 489) scale(1.52)"/>
+  <use href="#th-terminal" transform="translate(1140 686) scale(1.52)"/>
+  <g transform="translate(1250 0)">
+    <text y="238" class="label">Tagent Harness</text>
+    <text y="273" class="note">按项目汇总访问目的</text>
+    <text y="303" class="note">调用模型生成分工建议</text>
+    <text y="335" class="note" style="fill:var(--mint)">默认关闭 · 启用后先取计划</text>
+    <text y="442" class="label">共享项目</text>
+    <text y="477" class="note">源码与交接记录</text>
+    <text y="507" class="note">限制目录与读写权限</text>
+    <text y="537" class="note">写入时校验文件版本</text>
+    <text y="647" class="label">远程终端</text>
+    <text y="682" class="note">在被控端运行命令</text>
+    <text y="712" class="note">使用独立的终端会话</text>
+    <text y="742" class="note">需另行授权</text>
+  </g>
+  <path class="hair" d="M48 818H1512"/>
+  <text x="49" y="877" class="label">项目通道</text><text x="49" y="913" class="note">请求与回传</text>
+  <path class="hair" d="M214 850v87"/>
+  <g class="center">
+    <text x="314" y="884" class="label">Agent</text><text x="314" y="918" class="small">工具调用</text>
+    <text x="657" y="884" class="label">MCP 服务</text><text x="657" y="918" class="tech">LanDesktopAgent.exe</text>
+    <text x="1002" y="884" class="label">Controller</text><text x="1002" y="918" class="tech">ProjectClient</text>
+    <text x="1405" y="884" class="label">Host</text><text x="1405" y="918" class="tech">ProjectSession</text>
+    <text x="466" y="872" class="tech">stdio</text><text x="828" y="872" class="small">命名管道</text><text x="1201" y="872" class="tech">TLS · TCP 45836</text>
+  </g>
+  <g fill="none" stroke="var(--edge)" stroke-linecap="round" stroke-linejoin="round" stroke-width="2">
+    <path d="M392 894H540m-140-6-8 6 8 6m132-12 8 6-8 6M756 894H900m-136-6-8 6 8 6m128-12 8 6-8 6M1099 894h204m-196-6-8 6 8 6m188-12 8 6-8 6"/>
+  </g>
+</svg>

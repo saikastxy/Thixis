@@ -8,12 +8,23 @@ namespace LanDesktop.Direct
 {
     // One TLS connection can select at most one project. The host is authoritative
     // even for requests that bypass the controller UI and the MCP schema.
-    internal sealed class ProjectSession
+    internal sealed class ProjectSession : IDisposable
     {
         private readonly ProjectFiles[] grants;
+        private readonly TagentHarness harness;
+        private TagentHarness.Peer agent;
         public ProjectFiles Selected { get; private set; }
 
-        public ProjectSession(ProjectFiles[] grants) { this.grants = grants; }
+        public ProjectSession(ProjectFiles[] grants, TagentHarness harness = null)
+        {
+            this.grants = grants;
+            this.harness = harness;
+        }
+
+        public void Dispose()
+        {
+            if (agent != null) agent.Dispose();
+        }
 
         private static void Fields(Dictionary<string, object> args, params string[] allowed)
         {
@@ -41,15 +52,18 @@ namespace LanDesktop.Direct
             return (string)expected;
         }
 
-        private object Run(string name, Dictionary<string, object> args)
+        private object Run(string name, Dictionary<string, object> args, out Action afterReply)
         {
+            afterReply = null;
             if (name == "ping") { Fields(args); return new { ok = true }; }
             if (name == "project_list")
             {
                 Fields(args);
                 var available = Selected == null ? grants : new[] { Selected };
-                return new { projects = Array.ConvertAll(available, p => p.Description),
-                    selected = Selected == null ? null : Selected.Id };
+                var projects = Array.ConvertAll(available, p => p.Description);
+                string selected = Selected == null ? null : Selected.Id;
+                if (harness == null) return new { projects, selected };
+                return new { projects, selected, tagent = agent == null ? TagentHarness.BeforeSelection() : agent.Status(false) };
             }
             if (name == "project_select")
             {
@@ -59,10 +73,29 @@ namespace LanDesktop.Direct
                     throw new ArgumentException("此连接已锁定项目。如需切换，请在控制端断开后重新连接。");
                 var project = Array.Find(grants, p => p.Id == id);
                 if (project == null) throw new ArgumentException("未找到已授权的项目。");
+                if (Selected == null && harness != null) agent = harness.Join(project);
                 Selected = project;
+                if (agent != null) return new { project = project.Description, tagent = agent.Status(false) };
                 return new { project = project.Description };
             }
             if (Selected == null) throw new ArgumentException("请先用 project_list 和 project_select 选择项目。");
+            if (name == "project_tagent")
+            {
+                Fields(args);
+                if (agent == null) return new { tagent = new { state = "off", message = "未启用 Tagent。" } };
+                return new { tagent = agent.Status(true) };
+            }
+            if (name == "project_purpose")
+            {
+                Fields(args, "purpose");
+                if (agent == null) throw new ArgumentException("此连接未启用 Tagent，无需提交目的。");
+                return new { tagent = agent.Submit(Text(args, "purpose"), out afterReply) };
+            }
+            if (agent != null)
+            {
+                object notice = agent.Status(true, true);
+                if (notice != null) return new { tagent = notice };
+            }
             switch (name)
             {
                 case "project_context":
@@ -89,9 +122,18 @@ namespace LanDesktop.Direct
 
         internal object Execute(string name, Dictionary<string, object> args)
         {
-            try { return Run(name, args); }
+            Action afterReply;
+            object result = Execute(name, args, out afterReply);
+            if (afterReply != null) afterReply();
+            return result;
+        }
+
+        private object Execute(string name, Dictionary<string, object> args, out Action afterReply)
+        {
+            try { return Run(name, args, out afterReply); }
             catch (Exception ex)
             {
+                afterReply = null;
                 // Never include OS errors, absolute paths or raw filenames in remote errors.
                 if (!ProjectFiles.EntryError(ex)) throw;
                 if (ex.GetType() == typeof(ArgumentException)) return new { error = ex.Message };
@@ -111,9 +153,11 @@ namespace LanDesktop.Direct
                     !packet.TryGetValue("arguments", out args) || !(args is Dictionary<string, object>))
                     throw new InvalidDataException();
                 ProjectFiles before = Selected;
-                object result = Execute((string)name, (Dictionary<string, object>)args);
+                Action afterReply;
+                object result = Execute((string)name, (Dictionary<string, object>)args, out afterReply);
                 if (before != Selected) selected(Selected);
                 JsonPacket.Write(stream, result, JsonPacket.RequestLimit);
+                if (afterReply != null && authorized()) afterReply();
             }
         }
     }

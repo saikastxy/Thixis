@@ -13,12 +13,14 @@ namespace LanDesktop.Direct
     // is valid when the desktop starts before the user has chosen any folders.
     internal sealed class ProjectServer : IDisposable
     {
-        private sealed class GrantSet
+        private sealed class GrantSet : IDisposable
         {
             public readonly string Code = ProjectProtocol.NewCode();
             public readonly ProjectFiles[] Projects;
+            public readonly TagentSettings Settings;
+            public readonly TagentHarness Harness;
 
-            public GrantSet(IEnumerable<ProjectFiles> projects)
+            public GrantSet(IEnumerable<ProjectFiles> projects, TagentSettings settings)
             {
                 var accepted = new List<ProjectFiles>();
                 foreach (var project in projects)
@@ -27,6 +29,14 @@ namespace LanDesktop.Direct
                     accepted.Add(project);
                 }
                 Projects = accepted.ToArray();
+                Settings = settings == null ? new TagentSettings() : settings.Copy();
+                if (Settings.Mode != TagentMode.Off)
+                    Harness = new TagentHarness(new TagentModel(Settings), Settings.HighReasoning);
+            }
+
+            public void Dispose()
+            {
+                if (Harness != null) Harness.Dispose();
             }
         }
 
@@ -42,6 +52,22 @@ namespace LanDesktop.Direct
         private readonly FailedAttempts failures = new FailedAttempts();
         private readonly Stopwatch age = Stopwatch.StartNew();
         public string Code { get { return grants.Code; } }
+        public string TagentFailure
+        {
+            get
+            {
+                var current = grants.Harness;
+                return current == null ? "" : current.Failure;
+            }
+        }
+        public string TagentStatus
+        {
+            get
+            {
+                var current = grants.Harness;
+                return current == null ? "已关闭" : current.Status;
+            }
+        }
         private volatile bool stopped;
         public bool Stopped { get { return stopped; } }
 
@@ -58,18 +84,19 @@ namespace LanDesktop.Direct
             }
         }
 
-        public ProjectServer(LanSubnet local, IEnumerable<ProjectFiles> projects, string requiredNetwork = null)
+        public ProjectServer(LanSubnet local, IEnumerable<ProjectFiles> projects, string requiredNetwork = null,
+            TagentSettings settings = null)
         {
             this.local = local;
             network = TrustedNetwork.Read(local);
             if (requiredNetwork != null && network != requiredNetwork)
                 throw new InvalidOperationException("无法核对项目共享网络。");
-            grants = new GrantSet(projects);
             bool first;
             instance = new Mutex(false, HostDesktop.SharePrefix + "ProjectShare", out first);
             try
             {
                 if (!first) throw new InvalidOperationException("本机已有其他窗口在共享 Agent 项目。");
+                grants = new GrantSet(projects, settings);
                 certificate = DesktopProtocol.CreateCertificate();
                 listener = new TcpListener(new IPAddress(Ipv4.Bytes(local.Address)), ProjectProtocol.Port);
                 listener.ExclusiveAddressUse = true;
@@ -79,6 +106,7 @@ namespace LanDesktop.Direct
             catch
             {
                 if (listener != null) listener.Stop();
+                if (grants != null) grants.Dispose();
                 if (certificate != null) certificate.Dispose();
                 instance.Dispose();
                 throw;
@@ -87,15 +115,19 @@ namespace LanDesktop.Direct
 
         // Replace the code and grants together. Even a peer still authenticating
         // against the previous code must never see the next list of folders.
-        public void ReplaceProjects(IEnumerable<ProjectFiles> projects)
+        public void ReplaceProjects(IEnumerable<ProjectFiles> projects, TagentSettings settings = null)
         {
-            var next = new GrantSet(projects);
+            GrantSet previous;
             lock (gate)
             {
                 if (stopped) throw new InvalidOperationException("项目共享已停止。");
+                previous = grants;
+                var next = new GrantSet(projects, settings ?? previous.Settings);
+                if (previous.Harness != null) previous.Harness.Revoke();
                 grants = next;
                 foreach (var peer in peers.Keys) peer.Close();
             }
+            previous.Dispose();
         }
 
         private bool Authorized(uint address, GrantSet snapshot)
@@ -124,10 +156,11 @@ namespace LanDesktop.Direct
                         peers[peer] = ip + "　正在选择";
                     }
                     peer.ReceiveTimeout = 30000;
-                    new ProjectSession(snapshot.Projects).Serve(stream, () => Authorized(address, snapshot), delegate(ProjectFiles selected)
-                    {
-                        lock (gate) peers[peer] = ip + "　" + selected.Name;
-                    });
+                    using (var session = new ProjectSession(snapshot.Projects, snapshot.Harness))
+                        session.Serve(stream, () => Authorized(address, snapshot), delegate(ProjectFiles selected)
+                        {
+                            lock (gate) peers[peer] = ip + "　" + selected.Name;
+                        });
                 }
             }
             catch (Exception ex)
@@ -190,10 +223,12 @@ namespace LanDesktop.Direct
             {
                 if (stopped) return;
                 stopped = true;
+                if (grants.Harness != null) grants.Harness.Revoke();
                 listener.Stop();
                 foreach (var peer in peers.Keys) peer.Close();
                 instance.Dispose();
             }
+            grants.Dispose();
         }
     }
 }

@@ -13,6 +13,8 @@ namespace LanDesktop.Direct
         public bool WithDesktop { get; private set; }
         public bool KeepAfterDesktop { get; private set; }
         public IList<ProjectFiles> Projects { get; private set; }
+        private TagentSettings tagent = new TagentSettings();
+        public TagentSettings Tagent { get { return tagent.Copy(); } }
         public event Action Changed;
 
         public ProjectSharing()
@@ -23,6 +25,16 @@ namespace LanDesktop.Direct
         private void Notify()
         {
             if (Changed != null) Changed();
+        }
+
+        public void ConfigureTagent(TagentSettings settings)
+        {
+            if (WithDesktop) throw new InvalidOperationException("请先停止桌面共享，再在本机配置 Tagent。");
+            var next = settings.Copy();
+            next.Validate();
+            if (Server != null) Server.ReplaceProjects(Projects, next);
+            tagent = next;
+            Notify();
         }
 
         public void AddFolder(string path)
@@ -63,7 +75,7 @@ namespace LanDesktop.Direct
             if (!alreadySharing)
             {
                 if (!withDesktop && Projects.Count == 0) throw new InvalidOperationException("请至少添加一个项目。");
-                Server = new ProjectServer(local, Projects);
+                Server = new ProjectServer(local, Projects, settings: tagent);
             }
             WithDesktop = withDesktop;
             KeepAfterDesktop = withDesktop && alreadySharing;
@@ -89,7 +101,7 @@ namespace LanDesktop.Direct
                 if (local != null && network != null)
                 {
                     HostDesktop.RequireAvailable();
-                    Server = new ProjectServer(local, Projects, network);
+                    Server = new ProjectServer(local, Projects, network, tagent);
                 }
             }
             finally { Notify(); }

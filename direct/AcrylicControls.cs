@@ -360,6 +360,36 @@ namespace LanDesktop.Direct
         }
     }
 
+    internal sealed class AcrylicPicker : ComboBox
+    {
+        private readonly string placeholder;
+
+        public AcrylicPicker(string placeholder)
+        {
+            this.placeholder = placeholder;
+            DropDownStyle = ComboBoxStyle.DropDownList;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.ResizeRedraw | ControlStyles.AllPaintingInWmPaint, true);
+            SelectedIndexChanged += delegate { Invalidate(); };
+            DropDownClosed += delegate { Invalidate(); };
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            float s = g.DpiX / 96;
+            g.Clear(BackColor);
+            var area = new Rectangle(0, 0, Math.Max(1, Width - (int)(26 * s)), Height);
+            TextRenderer.DrawText(g, SelectedIndex < 0 ? placeholder : Text, Font, area,
+                Enabled && SelectedIndex >= 0 ? Thixis.Ink : Thixis.Muted, TextFormatFlags.VerticalCenter |
+                TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis |
+                TextFormatFlags.NoPrefix);
+            g.TranslateTransform(Width - 12 * s, Height / 2f);
+            g.RotateTransform(90);
+            Art.Icon(g, Glyph.Collapse, -8 * s, -8 * s, 16 * s, Thixis.Accent);
+        }
+    }
+
     // Keep native text editing, paste/IME, password masking and keyboard focus.
     internal sealed class Field : Panel
     {

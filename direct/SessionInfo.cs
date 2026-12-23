@@ -39,6 +39,7 @@ namespace LanDesktop.Controller
         private readonly bool files, trusted, builtin;
         private ProjectOption selected;
         private bool published;
+        private string tagentState;
 
         public SessionInfo(string address, string hostname, string mode, bool files = false,
             bool trusted = false, string account = null, bool builtin = false)
@@ -53,9 +54,21 @@ namespace LanDesktop.Controller
             lock (Active) Active.Add(this);
         }
 
-        public void UpdateProject(ProjectOption project, bool publish)
+        public void UpdateProject(ProjectOption project, bool publish, string tagent = null)
         {
-            lock (Active) { selected = project; published = publish; }
+            lock (Active) { selected = project; published = publish; tagentState = tagent; }
+        }
+
+        internal static string TagentLabel(string state)
+        {
+            switch (state)
+            {
+                case "purpose_required": return "Tagent 待说明目的";
+                case "waiting": return "Tagent 等待答复";
+                case "ready": return "Tagent 已答复";
+                case "failed": return "Tagent 答复失败";
+                default: return "Tagent";
+            }
         }
 
         public string Summary { get { return (string)Describe()["summary"]; } }
@@ -101,6 +114,8 @@ namespace LanDesktop.Controller
                 }
                 foreach (var project in projects)
                 {
+                    if (project.tagentState != null)
+                        parts.Add(project.selected == null ? "Tagent 已启用" : TagentLabel(project.tagentState));
                     if (!project.published || project.selected == null)
                     {
                         parts.Add(project.published ? "项目待选择" : "项目待选择（未向 Agent 开放）");
@@ -109,12 +124,15 @@ namespace LanDesktop.Controller
                         continue;
                     }
                     var item = project.selected;
-                    parts.Add(item.Name + (item.ReadOnly ? " 只读" : " 读写"));
+                    parts.Add(item.Name + (item.AgentId == null ? "" : " · " + item.AgentId) + (item.ReadOnly ? " 只读" : " 读写"));
                     if (projects.Count == 1)
                     {
                         choice = item;
                         state = "selected";
                         if (item.ReadOnly) next = "如需写入，请在控制码桌面中打开 Host → Agent 项目，选中目录并点击「允许读写」，再用新项目码重连。";
+                        if (project.tagentState == "purpose_required") next = "请用 project_purpose 说明本项目的访问目的，等待 Tagent 答复。";
+                        if (project.tagentState == "waiting") next = "请按 retry_after_ms 指定的间隔调用 project_tagent 等待答复。";
+                        if (project.tagentState == "failed") next = "请用 project_tagent 核对失败原因，重试时用 project_purpose 提交相同目的。";
                     }
                 }
                 parts.Add(terminal ? "终端已授权" + (account == null ? "" : "（" + account + "）") : "终端未授权");
@@ -124,6 +142,8 @@ namespace LanDesktop.Controller
                     { "hostname", hostname }, { "mode", mode }, { "trusted_controller", trusted },
                     { "agent_files", files && access.CanManage }, { "sha256_supported", files && access.CanManage && hostname != null },
                     { "project_session", mode == "project" }, { "project_status", state },
+                    { "tagent_enabled", tagentState != null }, { "tagent_state", tagentState },
+                    { "agent_id", selected == null ? null : selected.AgentId },
                     { "project", choice == null ? null : choice.Name },
                     { "read_only", choice == null ? (bool?)null : choice.ReadOnly },
                     { "terminal_authorized", terminal }, { "account", account },

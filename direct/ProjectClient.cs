@@ -13,10 +13,10 @@ namespace LanDesktop.Controller
 {
     internal sealed class ProjectOption
     {
-        public readonly string Id, Name;
+        public readonly string Id, Name, AgentId;
         public readonly bool ReadOnly;
 
-        public ProjectOption(Dictionary<string, object> values)
+        public ProjectOption(Dictionary<string, object> values, string agentId = null)
         {
             object id, name, readOnly;
             Guid parsed;
@@ -29,6 +29,9 @@ namespace LanDesktop.Controller
             Id = (string)id;
             Name = (string)name;
             ReadOnly = (bool)readOnly;
+            // Only the short project-scoped label belongs in the tab title.
+            if (agentId != null && System.Text.RegularExpressions.Regex.IsMatch(agentId, @"\AA[1-9][0-9]{0,9}\z"))
+                AgentId = agentId;
         }
 
     }
@@ -43,10 +46,12 @@ namespace LanDesktop.Controller
         private DesktopPipeServer pipe;
         private volatile bool closed;
         private volatile ProjectOption selected;
+        private volatile string tagentState;
         private SessionInfo info;
         public string Summary { get { lock (lifecycle) return info == null ? address : info.Summary; } }
         public bool Closed { get { return closed; } }
         public ProjectOption Selected { get { return selected; } }
+        public string TagentState { get { return tagentState; } }
 
         public ProjectClient(string address) { this.address = address; }
 
@@ -78,6 +83,7 @@ namespace LanDesktop.Controller
             {
                 if (closed) throw new IOException("项目连接已关闭。");
                 info = new SessionInfo(address, DesktopProtocol.SessionHost(tls.RemoteCertificate), "project");
+                info.UpdateProject(null, false, tagentState);
                 heartbeat = new Timer(KeepAlive, null, 5000, 5000);
             }
             return projects.ToArray();
@@ -97,17 +103,40 @@ namespace LanDesktop.Controller
             try
             {
                 if (closed || stream == null) throw new IOException("项目连接已关闭。");
+                if (tagentState == null)
+                {
+                    if (name == "project_purpose") throw new InvalidOperationException("此项目连接未启用 Tagent，未发送目的。");
+                    if (name == "project_tagent")
+                    {
+                        if (args.Count != 0) throw new ArgumentException("不支持该参数。");
+                        return new Dictionary<string, object> { { "tagent", new { state = "off", message = "此项目连接未启用 Tagent。" } } };
+                    }
+                }
                 Dictionary<string, object> result;
                 try { result = ProjectProtocol.Call(stream, name, args); }
                 catch { Dispose(); throw; } // Never reuse a stream after a partial response.
                 object value;
                 if (result.TryGetValue("error", out value)) throw new InvalidOperationException(value as string ?? "操作失败。");
+                // Remember only the state observed by the Agent. A background status
+                // poll could consume a new plan before the Agent has seen it.
+                string previous = tagentState, agentId = null;
+                if (result.TryGetValue("tagent", out value))
+                {
+                    var data = value as Dictionary<string, object>;
+                    string state = data != null && data.TryGetValue("state", out value) ? value as string : null;
+                    if (state == "purpose_required" || state == "waiting" || state == "ready" || state == "failed")
+                    {
+                        tagentState = state;
+                        if (data.TryGetValue("agent_id", out value)) agentId = value as string;
+                    }
+                }
                 if (name == "project_select")
                 {
                     if (!result.TryGetValue("project", out value)) throw new InvalidDataException("选择项目失败。");
-                    selected = new ProjectOption(value as Dictionary<string, object>);
-                    lock (lifecycle) info.UpdateProject(selected, pipe != null);
+                    selected = new ProjectOption(value as Dictionary<string, object>, agentId);
                 }
+                if (name == "project_select" || previous != tagentState)
+                    lock (lifecycle) if (info != null) info.UpdateProject(selected, pipe != null, tagentState);
                 return result;
             }
             finally { Monitor.Exit(io); }
@@ -129,7 +158,7 @@ namespace LanDesktop.Controller
                 if (pipe != null) return;
                 pipe = new DesktopPipeServer(Tool);
                 pipe.Start();
-                info.UpdateProject(selected, true);
+                info.UpdateProject(selected, true, tagentState);
             }
         }
 

@@ -20,12 +20,13 @@ namespace LanDesktop.Direct
         private readonly TextBox code = new TextBox { ReadOnly = true, AccessibleName = "项目码" };
         private readonly Label connections;
         private readonly Label network;
+        private readonly TagentIndicator tagent = new TagentIndicator();
         private LanSubnet currentNetwork;
         private readonly ToolTip details = new ToolTip();
 
         public HostProjectWindow(LanSubnet local, ProjectSharing sharing, Action<bool> setLocalDialogOpen,
             Func<IntPtr, bool> acceptsInput, Func<IntPtr, bool> acceptsManagementInput)
-            : base("共享 Agent 项目", 1, "添加允许访问的项目文件夹，默认只读。", 36, 0, 49, 36, 44, 56, 50)
+            : base("共享 Agent 项目", 1, "添加允许访问的项目文件夹，默认只读。", 50, 0, 49, 32, 44, 46, 50)
         {
             this.sharing = sharing;
             this.setLocalDialogOpen = setLocalDialogOpen;
@@ -33,7 +34,14 @@ namespace LanDesktop.Direct
             this.acceptsManagementInput = acceptsManagementInput;
             network = Caption("", true);
             UpdateNetwork(local);
-            Card.Controls.Add(network, 0, 0);
+            var heading = Thixis.Row(-218, 100, -118);
+            heading.Margin = new Padding(0, 0, 0, 4);
+            var configure = new AcrylicButton("Tagent 设置", Glyph.None) { Dock = DockStyle.Fill, Margin = Padding.Empty };
+            configure.Click += delegate { ConfigureTagent(HostInput.RemoteMessageTag()); };
+            heading.Controls.Add(network, 0, 0);
+            heading.Controls.Add(tagent, 1, 0);
+            heading.Controls.Add(configure, 2, 0);
+            Card.Controls.Add(heading, 0, 0);
             Card.Controls.Add(Actions(add, change, remove), 0, 2);
             Card.Controls.Add(Caption("项目码　·　更改清单或权限会断开项目连接并生成新码", true), 0, 3);
             var codeRow = Thixis.Row(100, -148);
@@ -97,10 +105,32 @@ namespace LanDesktop.Direct
             RefreshState();
         }
 
+        private void ConfigureTagent(IntPtr tag)
+        {
+            if (tag != IntPtr.Zero || sharing.WithDesktop)
+            {
+                Report("请先停止桌面共享，再由机主在本机设置 Tagent。", true);
+                return;
+            }
+            setLocalDialogOpen(true);
+            try
+            {
+                using (var dialog = new TagentWindow(sharing.Tagent, sharing.Server != null))
+                {
+                    if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                    sharing.ConfigureTagent(dialog.Settings);
+                    Report("已" + (dialog.Settings.Mode == TagentMode.Off ? "关闭" : "启用") + " Tagent。" +
+                        (sharing.Server == null ? "退出 Host 后设置失效。" : "原项目码和项目连接已失效。"));
+                }
+            }
+            catch (Exception ex) { Report("未能更改 Tagent 设置。" + ex.Message, true); }
+            finally { setLocalDialogOpen(false); }
+        }
+
         internal void UpdateNetwork(LanSubnet local)
         {
             currentNetwork = local;
-            network.Text = "共享项目　·　" + Ipv4.Format(local.Address);
+            network.Text = "共享项目 · " + Ipv4.Format(local.Address);
         }
 
         private bool ManagementAction()
@@ -198,6 +228,9 @@ namespace LanDesktop.Direct
         private void RefreshPeers()
         {
             var server = sharing.Server;
+            string state = server == null ? "未共享" : server.TagentStatus;
+            string failure = server != null && state.Contains("失败") ? server.TagentFailure : null;
+            if (tagent.UpdateState(sharing.Tagent, state, failure)) details.SetToolTip(tagent, tagent.AccessibleName);
             if (server == null) return;
             string[] peers = server.Connections;
             string text = peers.Length == 0 ? "等待连接　·　可同时接入 8 台控制端" :
@@ -217,6 +250,7 @@ namespace LanDesktop.Direct
             RefreshTimer.Enabled = server != null;
             code.Text = server == null ? "" : server.Code;
             UpdateButtons();
+            RefreshPeers();
             if (server == null)
             {
                 if (sharing.WithDesktop)
@@ -234,7 +268,6 @@ namespace LanDesktop.Direct
                 return;
             }
             Brand.State("共享中", Thixis.Ready);
-            RefreshPeers();
             Report(sharing.WithDesktop ? "桌面和 Agent 正在共享。关闭此窗口不会中断连接。" :
                 "仅共享项目。将地址和项目码交给协作者，关闭此窗口会停止项目共享。");
         }
